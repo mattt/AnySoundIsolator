@@ -37,11 +37,25 @@
     /// On an Apple M4 Max on 2026-11-20, it isolated about 10 seconds of audio in each second,
     /// and the process had a peak memory footprint of 4.2 to 4.6 GB, whatever the length of the audio.
     /// Streams that are open at the same time share the loaded weights and render their windows in turn.
-    /// While a stream is open, the model limits MLX's cache of free GPU buffers to 512 MB,
-    /// unless the limit is already lower.
-    /// The limit is one setting for the process, so it also applies to other MLX code in the app
-    /// during that time. When its last stream ends, the model puts the earlier limit back,
-    /// unless the app set another limit in the meantime.
+    ///
+    /// The model limits MLX's cache of free GPU buffers, `Memory.cacheLimit`, to 512 MiB
+    /// while its weights are loaded.
+    /// The limit is one setting for the whole process,
+    /// so it also applies to other MLX code in the app during that time.
+    /// When an isolation or a stream loads the weights,
+    /// the model saves the current limit and sets 512 MiB, unless the limit is already 512 MiB or lower.
+    /// When the model releases the weights after the last isolation or stream that uses them ends,
+    /// it frees the cached buffers and puts the saved limit back,
+    /// but only if the limit is still 512 MiB.
+    ///
+    /// The app, or another package that uses MLX, can change the same setting at any time,
+    /// and the model leaves a limit other than 512 MiB as it is.
+    /// When two packages each save the limit and put it back,
+    /// the limit that remains depends on which one releases last,
+    /// and it can be 512 MiB after both release.
+    /// An app that sets its own limit should set it again after its last isolation or stream ends.
+    /// The model cannot tell an app's limit of exactly 512 MiB from its own,
+    /// so it replaces that limit with the saved one.
     ///
     /// The first render in a process takes longer than the others,
     /// because Metal compiles the network's GPU kernels or reads them from its cache for the app.

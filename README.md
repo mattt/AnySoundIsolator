@@ -308,10 +308,31 @@ to keep memory use bounded.
 
 By default, MLX's limit for its cache of freed GPU buffers is its memory limit,
 which depends on the Mac's memory.
-While a stream is open, the package limits the process-wide cache to 512 MiB
-unless the limit is already lower.
-It restores the previous limit afterward unless the app has set another one.
-With MLX's default limit, a one-minute render used 5.5 GB and ran 3 percent faster.
+With that limit, a one-minute render used 5.5 GB and ran 3 percent faster.
+The package uses a limit of 512 MiB instead.
+
+The limit, MLX's `Memory.cacheLimit`, is one setting for the whole process,
+and the package changes it at two times:
+
+- When an isolation or a stream loads the weights,
+  the package saves the current limit and sets 512 MiB,
+  unless the limit is already 512 MiB or lower.
+  Isolations and streams that use the loaded weights do not change the limit again.
+- When the package releases the weights after the last isolation or stream that uses them ends,
+  it frees the cached buffers.
+  If the limit is still 512 MiB, it puts the saved limit back;
+  otherwise, it leaves the limit as it is.
+
+Between these two times, the limit of 512 MiB also applies to other MLX code in the app.
+The app, or another package that uses MLX, can change the same setting at any time.
+When two packages each save the limit and put it back,
+the limit that remains depends on which one releases last.
+For example, if another package sets its own limit while this package's limit is in effect,
+and this package releases first,
+the other package puts back 512 MiB, and that limit stays.
+An app that sets its own limit should set it again after its last isolation or stream ends.
+The package cannot tell an app's limit of exactly 512 MiB from its own,
+so it replaces that limit with the saved one when it releases the weights.
 
 Metal compiles GPU kernels on first use and caches them per app.
 An empty cache added about 2.4 s.
