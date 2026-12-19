@@ -190,13 +190,19 @@
         /// Checks the verification marker against the file's size and identity,
         /// without network access and without computing a digest.
         func status(of checkpoint: InworldCheckpoint) -> Status {
+            verifiedIdentity(of: checkpoint) != nil ? .installed : .missing
+        }
+
+        /// Returns the verified identity of the file on disk when it matches the verification marker,
+        /// or `nil` when the file is absent or unverified.
+        func verifiedIdentity(of checkpoint: InworldCheckpoint) -> FileIdentity? {
             let file = fileURL(for: checkpoint)
             guard let data = try? Data(contentsOf: markerURL(for: checkpoint)),
                 let marker = try? JSONDecoder().decode(VerificationMarker.self, from: data),
                 marker.checkpoint == checkpoint, marker.file == file.standardizedFileURL.path,
                 let identity = Self.fileIdentity(file), identity.size == checkpoint.size, identity == marker.identity
-            else { return .missing }
-            return .installed
+            else { return nil }
+            return identity
         }
 
         /// Whether an installation of the checkpoint is running in this store.
@@ -284,8 +290,8 @@
         /// - Returns: The identity of the file that was hashed.
         private func verify(_ checkpoint: InworldCheckpoint) throws -> FileIdentity {
             let file = fileURL(for: checkpoint)
-            func reject(_ reason: String) -> SoundIsolationError {
-                discard(file, of: checkpoint)
+            func reject(_ reason: String, identity: FileIdentity) -> SoundIsolationError {
+                discard(file, of: checkpoint, rejectedIdentity: identity)
                 return .assetVerificationFailed("The model file \(checkpoint.path) failed verification: \(reason)")
             }
             guard Self.fileIdentity(file) != nil, let reader = try? FileHandle(forReadingFrom: file),
@@ -297,7 +303,7 @@
             }
             defer { try? reader.close() }
             guard identity.size == checkpoint.size else {
-                throw reject("expected \(checkpoint.size) bytes, received \(identity.size) bytes.")
+                throw reject("expected \(checkpoint.size) bytes, received \(identity.size) bytes.", identity: identity)
             }
             let digest = try Self.sha256(of: reader)
             guard Self.fileIdentity(descriptor: reader.fileDescriptor) == identity,
@@ -308,19 +314,25 @@
                 )
             }
             guard digest == checkpoint.sha256 else {
-                throw reject("expected SHA-256 \(checkpoint.sha256), received \(digest).")
+                throw reject("expected SHA-256 \(checkpoint.sha256), received \(digest).", identity: identity)
             }
             return identity
         }
 
-        /// Removes the file's entry in the snapshot and the blob that it links to.
-        private func discard(_ file: URL, of checkpoint: InworldCheckpoint) {
+        /// Removes the rejected snapshot entry, and removes the blob only when its name matches
+        /// the expected digest and its identity still matches the rejected file.
+        private func discard(_ file: URL, of checkpoint: InworldCheckpoint, rejectedIdentity: FileIdentity) {
             let target = file.resolvingSymlinksInPath()
             let blobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model).resolvingSymlinksInPath()
-            if target.deletingLastPathComponent().path == blobs.path {
+            if Self.fileIdentity(file) == rejectedIdentity {
+                try? FileManager.default.removeItem(at: file)
+            }
+            if target.deletingLastPathComponent().path == blobs.path,
+                target.lastPathComponent == checkpoint.sha256,
+                Self.fileIdentity(target) == rejectedIdentity
+            {
                 try? FileManager.default.removeItem(at: target)
             }
-            try? FileManager.default.removeItem(at: file)
         }
 
         /// Keeps the files in the package's own cache out of device backups.

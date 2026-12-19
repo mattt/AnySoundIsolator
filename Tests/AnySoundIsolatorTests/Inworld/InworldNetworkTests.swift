@@ -329,6 +329,39 @@
             }
         }
 
+        /// A file replaced between verification and runtime key creation is refused,
+        /// even if another caller already loaded the replacement through `.file`.
+        @Test func fileReplacedBeforeKeyCreationIsRefused() async throws {
+            try await withTemporaryDirectory { directory in
+                let url = directory.appending(path: "weights.safetensors")
+                try Data([1]).write(to: url)
+                let verifiedIdentity = try #require(InworldAssetStore.fileIdentity(url))
+
+                // Replace the file before the runtime creates its key, and load the replacement unverified.
+                try Data([1, 2]).write(to: url, options: .atomic)
+                let loads = Mutex(0)
+                let load: @Sendable (URL) async throws -> InworldRuntime = { _ in
+                    loads.withLock { $0 += 1 }
+                    return await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { $0 }
+                }
+                let unverified = try await InworldRuntime.shared(contentsOf: url, load: load)
+                #expect(loads.withLock { $0 } == 1)
+
+                // A built-in caller carrying the verified identity refuses both loading and reusing the replacement.
+                await #expect {
+                    _ = try await InworldRuntime.shared(
+                        contentsOf: url,
+                        expectedIdentity: verifiedIdentity,
+                        load: load
+                    )
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+                #expect(loads.withLock { $0 } == 1)
+                withExtendedLifetime(unverified) {}
+            }
+        }
+
         /// The last owner of a runtime can be on any thread.
         /// The runtime, with its compiled function, is released on the thread of `InworldDevice`.
         @Test func runtimeIsReleasedOnTheDeviceThread() async throws {

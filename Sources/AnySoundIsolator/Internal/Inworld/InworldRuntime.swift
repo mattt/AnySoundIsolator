@@ -220,14 +220,21 @@
         ///
         /// - Parameters:
         ///   - url: The checkpoint file.
+        ///   - expectedIdentity: When non-nil, the verified identity that the file must match before reuse or loading.
         ///   - load: Loads the file. Tests replace it.
-        /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)`` when the file at the location changes
-        ///   during the load, or the error of the load.
+        /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/assetVerificationFailed``
+        ///   when the file does not match `expectedIdentity` or changes during the load, or the error of the load.
         nonisolated static func shared(
             contentsOf url: URL,
+            expectedIdentity: InworldAssetStore.FileIdentity? = nil,
             load: @escaping @Sendable (URL) async throws -> InworldRuntime = load(contentsOf:)
         ) async throws -> InworldRuntime {
             let key = key(for: url)
+            if let expectedIdentity, key.identity != expectedIdentity {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The checkpoint file \(url.lastPathComponent) changed after verification."
+                )
+            }
             let work = entries.withLock { entries in
                 // Remove the entries of earlier files at this location that nothing uses.
                 // A caller that holds such an entry and has not started to wait loads for itself alone.
@@ -241,6 +248,11 @@
                 return entry.load
             }
             return try await work.value {
+                if let expectedIdentity, Self.key(for: url).identity != expectedIdentity {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The checkpoint file \(url.lastPathComponent) changed after verification."
+                    )
+                }
                 // The work looks at the table itself.
                 // A caller that looked before it waited could miss a load that ended in between,
                 // and then load a second copy of the weights.

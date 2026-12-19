@@ -65,6 +65,44 @@
             }
         }
 
+        /// A misdirected snapshot link pointing to another revision's valid blob removes only the bad snapshot entry,
+        /// leaving the other revision's blob and snapshot intact.
+        @Test func badSnapshotLinkDoesNotDeleteAnotherRevisionsBlob() async throws {
+            try await withTemporaryDirectory { root in
+                let firstData = data
+                var secondData = data
+                secondData[0] ^= 0xAA
+                var firstCheckpoint = InworldFixture.checkpoint(for: firstData)
+                firstCheckpoint.revision = String(repeating: "1", count: 40)
+                var secondCheckpoint = InworldFixture.checkpoint(for: secondData)
+                secondCheckpoint.revision = String(repeating: "2", count: 40)
+                let server = StubModelServer(files: [InworldFixture.path: firstData])
+                let store = server.makeStore(root: root)
+                try await store.install(firstCheckpoint)
+                let firstSnapshot = store.fileURL(for: firstCheckpoint)
+                let firstBlob = firstSnapshot.resolvingSymlinksInPath()
+                #expect(firstBlob.lastPathComponent == firstCheckpoint.sha256)
+
+                // Point the second revision's snapshot at the first revision's valid blob.
+                let secondSnapshot = store.fileURL(for: secondCheckpoint)
+                try FileManager.default.createDirectory(
+                    at: secondSnapshot.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try FileManager.default.createSymbolicLink(at: secondSnapshot, withDestinationURL: firstBlob)
+
+                await #expect {
+                    try await store.verifyAndRecord(secondCheckpoint)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+                #expect(!FileManager.default.fileExists(atPath: secondSnapshot.path))
+                #expect(FileManager.default.fileExists(atPath: firstBlob.path))
+                #expect(try Data(contentsOf: firstSnapshot) == firstData)
+                #expect(store.status(of: firstCheckpoint) == .installed)
+            }
+        }
+
         @Test func fileThatAnotherToolCachedIsVerifiedWithoutADownload() async throws {
             try await withTemporaryDirectory { root in
                 let server = StubModelServer(files: [InworldFixture.path: data])

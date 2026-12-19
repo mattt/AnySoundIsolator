@@ -253,19 +253,33 @@
             // The isolator checks the sound and format before it asks; a direct caller may not.
             try validateSound(request.sound)
             try PCM.validateFormat(sampleRate: request.sampleRate, channelCount: request.channelCount)
-            switch availability {
-            case .available:
-                break
-            case .unavailable(let reason) where reason == .unsupportedHardware:
+            let expectedIdentity: InworldAssetStore.FileIdentity?
+            #if arch(arm64)
+                switch assets.storage {
+                case .builtIn:
+                    if store.isInstalling(checkpoint) {
+                        throw SoundIsolationError.assetsUnavailable(
+                            "The Inworld checkpoint is not installed. Install it with assetInstallationRequest()."
+                        )
+                    }
+                    guard let identity = store.verifiedIdentity(of: checkpoint) else {
+                        throw SoundIsolationError.assetsUnavailable(
+                            "The Inworld checkpoint is not installed. Install it with assetInstallationRequest()."
+                        )
+                    }
+                    expectedIdentity = identity
+                case .file(let url):
+                    guard url.isFileURL, InworldAssetStore.fileIdentity(url) != nil else {
+                        throw SoundIsolationError.assetsUnavailable(missingFileDescription)
+                    }
+                    expectedIdentity = nil
+                }
+            #else
                 throw SoundIsolationError.unavailableModel("The Inworld model needs Apple silicon.")
-            case .unavailable:
-                throw SoundIsolationError.assetsUnavailable(
-                    assets == .builtIn
-                        ? "The Inworld checkpoint is not installed. Install it with assetInstallationRequest()."
-                        : missingFileDescription
-                )
-            }
-            return InworldSoundIsolationExecutor(runtime: try await InworldRuntime.shared(contentsOf: file))
+            #endif
+            return InworldSoundIsolationExecutor(
+                runtime: try await InworldRuntime.shared(contentsOf: file, expectedIdentity: expectedIdentity)
+            )
         }
     }
 
