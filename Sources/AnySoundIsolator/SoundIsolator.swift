@@ -110,12 +110,15 @@ public struct SoundIsolator: Sendable {
     /// so an engine that returns everything at the end needs memory for the whole file.
     /// The source can be any file that `AVAudioFile` reads.
     /// The destination's path extension selects its type:
-    /// `wav` and `caf` hold Float32 samples and so hold the output exactly;
+    /// `wav` and `caf` hold Float32 samples and so hold the output exactly
+    /// (`wav` requires whole-hertz sample rates; `caf` also preserves fractional rates);
     /// `m4a` holds AAC, which is smaller and is not exact.
     /// The source, the destination, and the background must be different files,
     /// and a destination cannot be a directory.
     /// A destination that is a symbolic link must have the same extension, ignoring case, as the file it names.
-    /// The isolator checks both destinations before it opens a file.
+    /// The isolator checks both destinations and known encoder format restrictions before staging files;
+    /// any encoder error discovered while creating or writing a staged file still discards temporary files
+    /// and preserves existing destinations.
     ///
     /// The isolator writes each output to a temporary file in the destination's directory.
     /// When all the audio is written, it closes each temporary file, checks for cancellation one final time,

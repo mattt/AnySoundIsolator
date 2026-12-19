@@ -573,6 +573,50 @@ import Testing
         }
     }
 
+    /// WAV rejects fractional sample rates (which its whole-hertz header would truncate) while CAF preserves them,
+    /// and format-error classification checks error domains without trapping on out-of-range codes.
+    @Test func fractionalSampleRateAndErrorDomainClassification() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fractionalRate = 44_100.5
+        let source = directory.appending(path: "source.caf")
+        let samples = Array(TestAudio.voice(seconds: 0.1, sampleRate: fractionalRate))
+        try TestAudio.write([samples], to: source, sampleRate: fractionalRate)
+
+        let isolator = SoundIsolator(model: StandInModel(gain: 1))
+        let wavOut = directory.appending(path: "out.wav")
+        await #expect {
+            try await isolator.isolate(contentsOf: source, to: wavOut)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(!FileManager.default.fileExists(atPath: wavOut.path))
+
+        let cafOut = directory.appending(path: "out.caf")
+        try await isolator.isolate(contentsOf: source, to: cafOut)
+        let header = try AVAudioFile(forReading: cafOut).fileFormat
+        #expect(header.sampleRate == fractionalRate)
+
+        // Format-error classification matches known audio domains and ignores unrelated domains or huge codes.
+        #expect(
+            AudioFile.isFormatError(
+                NSError(domain: "com.apple.coreaudio.avfaudio", code: Int(kExtAudioFileError_MaxPacketSizeUnknown))
+            )
+        )
+        #expect(
+            AudioFile.isFormatError(
+                NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioFormatUnsupportedDataFormatError))
+            )
+        )
+        #expect(
+            !AudioFile.isFormatError(
+                NSError(domain: NSCocoaErrorDomain, code: Int(kExtAudioFileError_MaxPacketSizeUnknown))
+            )
+        )
+        #expect(!AudioFile.isFormatError(NSError(domain: "com.apple.coreaudio.avfaudio", code: Int.max)))
+        #expect(!AudioFile.isFormatError(NSError(domain: "com.apple.coreaudio.avfaudio", code: -54)))
+    }
+
     /// Both 0-frame and 1-frame files with an unsupported rate are rejected before staging or executor creation,
     /// preserving existing destinations for file isolation and failing for empty file streams too.
     @Test(arguments: [0, 1])

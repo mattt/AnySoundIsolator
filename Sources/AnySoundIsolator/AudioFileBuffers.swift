@@ -334,11 +334,20 @@ enum AudioFile {
         return Identity(device: status.st_dev, inode: status.st_ino)
     }
 
-    /// Checks whether the destination's encoder supports `format`, before staging any file.
+    /// Checks known encoder format restrictions for `destination` before staging any file.
     static func validateOutputFormat(_ format: AVAudioFormat, for destination: URL) throws {
         try PCM.validateFormat(sampleRate: format.sampleRate, channelCount: Int(format.channelCount))
         switch destination.pathExtension.lowercased() {
-        case "wav", "caf":
+        case "wav":
+            guard format.sampleRate == format.sampleRate.rounded(),
+                UInt32(exactly: format.sampleRate) != nil
+            else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "WAV output requires a whole-hertz sample rate; got \(format.sampleRate) Hz. "
+                        + "Use CAF to preserve fractional sample rates."
+                )
+            }
+        case "caf":
             return
         case "m4a":
             guard supportsAACEncode(format: format) else {
@@ -397,10 +406,20 @@ enum AudioFile {
         return status == noErr ? ranges : nil
     }
 
+    /// The error domains whose numeric codes are CoreAudio / AudioToolbox `OSStatus` values.
+    private static let audioStatusDomains: Set<String> = [
+        NSOSStatusErrorDomain,
+        AVFoundationErrorDomain,
+        "com.apple.coreaudio.avfaudio",
+    ]
+
     /// Whether an error from `AVAudioFile` or AudioToolbox represents an unsupported audio format
     /// rather than an I/O or permission failure.
     static func isFormatError(_ error: any Error) -> Bool {
-        let code = OSStatus((error as NSError).code)
+        let nsError = error as NSError
+        guard audioStatusDomains.contains(nsError.domain),
+            let code = OSStatus(exactly: nsError.code)
+        else { return false }
         return code == kAudioFormatUnsupportedDataFormatError
             || code == kAudioFileUnsupportedDataFormatError
             || code == kAudioConverterErr_FormatNotSupported
