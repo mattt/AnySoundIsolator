@@ -41,7 +41,7 @@ If your app runs other MLX code on another thread, use 0.32.2 or later.
 Add the package to your `Package.swift`.
 
 ```swift
-.package(url: "https://github.com/mattt/AnySoundIsolator", from: "0.1.0")
+.package(url: "https://github.com/mattt/AnySoundIsolator", from: "0.2.0")
 ```
 
 With the default traits, the library has no dependencies.
@@ -50,7 +50,7 @@ Enable the `MLX` trait to add the Inworld model,
 and [swift-huggingface](https://github.com/huggingface/swift-huggingface).
 
 ```swift
-.package(url: "https://github.com/mattt/AnySoundIsolator", from: "0.1.0", traits: ["MLX"])
+.package(url: "https://github.com/mattt/AnySoundIsolator", from: "0.2.0", traits: ["MLX"])
 ```
 
 ## Usage
@@ -71,14 +71,18 @@ try await isolator.isolate(
 )
 ```
 
-Use `.wav` or `.caf` to preserve Float32 samples exactly,
+Use `.wav` or `.caf` to preserve Float32 samples exactly
+(`.wav` requires whole-hertz sample rates; `.caf` also preserves fractional rates),
 or `.m4a` for a smaller, lossy AAC file.
 `SoundIsolator.writableFileExtensions` lists the supported output extensions.
 A symbolic link destination must have the same extension, ignoring case, as the file it names.
 Both built-in models process recordings in blocks to keep memory use bounded.
 
-The isolator checks the requested sound, both destinations, and encoder support before staging files,
+The isolator checks the requested sound, both destinations, model capabilities on the source header,
+and known encoder format restrictions before staging files,
 then writes temporary files alongside the destinations.
+Any encoder error discovered while creating or writing a staged file still discards temporary files
+and preserves existing destinations.
 If isolation fails or you cancel the task before the final check after closing the temporary files,
 the isolator discards temporary files and preserves existing destinations.
 Once replacement starts after that final check, it runs to completion:
@@ -441,7 +445,17 @@ and `context` (`SoundIsolationError.Context`, carrying `debugDescription` and `u
 `missingAssets` is now `.assetsUnavailable`,
 and `unsupportedConfiguration` is split into `.unsupportedSound`, `.unsupportedAudioFormat`,
 `.unsupportedOutput`, `.unsupportedCheckpoint`, and `.unsupportedConfiguration`.
-A new `.invalidState` kind reports calls on a finished executor.
+A new `.invalidState` kind reports well-formed calls after `finish()`
+on an executor returned by `InworldSoundIsolationModel`,
+and overlapping `next()` calls on copies of one `IsolationStream` iterator.
+
+Several error classifications also changed:
+
+- Excess PCM dimensions (more than 65,535 channels or sample rates above 16,777,216 Hz)
+  now report `.unsupportedAudioFormat` instead of `.invalidAudio`.
+- Missing Inworld checkpoint weights now report `.unsupportedCheckpoint` instead of `.invalidResult`.
+- Direct calls to `InworldSoundIsolationModel.makeExecutor(for:)` now wrap native loader errors
+  in `.backendFailure` instead of rethrowing raw MLX errors.
 
 Before:
 
@@ -476,15 +490,28 @@ with static properties and factory methods.
 Replace exhaustive `switch` statements with equality checks or add a `default` case.
 `ChannelPolicy` and `Quality` no longer conform to `CaseIterable` or `RawRepresentable`.
 
+For `InworldSoundIsolationModel.Assets`, adding a `default` case cannot extract the `URL`
+from `case .file(let url)`; retain the `URL` you passed in if you need it afterward.
+`Assets.file(_:)` now standardizes file URLs immediately when the `Assets` value is created
+(previously done in `InworldSoundIsolationModel.init`),
+and supplied files no longer need a `.safetensors` filename extension.
+
 ### `SoundIsolationModel.capabilities` replaces `supportedSounds`
 
-Custom models now declare `capabilities: SoundIsolationCapabilities` instead of `supportedSounds`.
+Custom models now declare `capabilities: SoundIsolationCapabilities` instead of `supportedSounds`,
+and `SoundIsolationRequest.validate(for:)` enforces those capabilities before executor creation.
+Because `SoundIsolationModel.capabilities` has a default implementation (voice only,
+with runtime-determined native sample rates and channels),
+a 0.1 custom model that still declares `supportedSounds` compiles without an error
+and silently falls back to voice-only capabilities.
+Replace `supportedSounds` with `capabilities` in every custom model that supports another sound.
 
 Before:
 
 ```swift
-struct MyModel: SoundIsolationModel {
-    var supportedSounds: Set<SoundIsolator.Sound> { [.voice] }
+struct MusicModel: SoundIsolationModel {
+    var availability: Availability<Never> { .available }
+    var supportedSounds: Set<SoundIsolator.Sound> { [SoundIsolator.Sound(rawValue: "music")] }
     ...
 }
 ```
@@ -492,9 +519,14 @@ struct MyModel: SoundIsolationModel {
 After:
 
 ```swift
-struct MyModel: SoundIsolationModel {
+struct MusicModel: SoundIsolationModel {
+    var availability: Availability<Never> { .available }
     var capabilities: SoundIsolationCapabilities {
-        SoundIsolationCapabilities(sounds: [.voice])
+        SoundIsolationCapabilities(
+            sounds: [SoundIsolator.Sound(rawValue: "music")],
+            nativeSampleRates: .fixed(48_000),
+            nativeChannels: .range(1 ... 2)
+        )
     }
     ...
 }
@@ -504,7 +536,8 @@ struct MyModel: SoundIsolationModel {
 
 `AudioSamples.init(channels:)`, `AudioSamples.init(channelCount:)`,
 and `AudioSamples.init(channelCount:frameCount:)` now throw a `SoundIsolationError`
-with kind `.invalidAudio` for unequal channel lengths or negative counts instead of trapping.
+with kind `.invalidAudio` for zero channels, more than 65,535 channels, unequal channel lengths,
+negative counts, or unrepresentable sample counts instead of trapping.
 `AudioSamples.channels` can no longer be mutated from outside the package.
 
 Before:
@@ -550,21 +583,41 @@ instead of `IsolationStream<AudioFileBuffers>`.
 `IsolationOptions` and `SoundIsolationRequest` conform to `Sendable` and `Equatable`,
 not `Hashable`, so 1.x can add `Equatable` per-call custom options without breaking dictionary keys.
 
-### Stricter validation and buffer isolation
+### Buffer copies and pointer lifetime
+
+`AudioInput.buffer`, `IsolatedAudio.buffer`, and `IsolatedAudio.source`
+now return independent copies on each access instead of sharing mutable storage.
+A pointer read from `audio.buffer.floatChannelData![0]` can outlive that temporary copy
+even while `audio` remains alive.
+Bind the returned buffer to a local variable and keep it alive while reading its pointer:
+
+```swift
+let buffer = audio.buffer
+withExtendedLifetime(buffer) {
+    if let channel = buffer.floatChannelData?[0] {
+        // Read up to Int(buffer.frameLength) samples from `channel`.
+    }
+}
+```
+
+### Stricter validation
 
 - Unsupported sounds fail with `.unsupportedSound` before asset preparation,
   file access, buffer conversion, or reading from a stream.
+- Model capability limits are enforced on file headers (including empty files)
+  and on buffer formats before staging files, converting PCM, or creating executors.
 - Nonfinite PCM samples (`NaN`, `infinity`, `-infinity`) fail with `.invalidAudio`
-  before reaching any engine.
-- `AudioInput.buffer`, `IsolatedAudio.buffer`, and `IsolatedAudio.source`
-  return independent copies on each read instead of sharing mutable storage.
+  before reaching any engine, and nonfinite engine outputs fail with `.invalidResult`.
 - Symbolic link destinations whose target has a different path extension (ignoring case)
   fail with `.unsupportedOutput`.
-- Unsupported output encoder formats (such as 96 kHz or 3-channel `.m4a`)
+- Known output encoder restrictions (such as fractional sample rates for `.wav`,
+  or unsupported sample rates and channel counts for `.m4a`)
   fail with `.unsupportedAudioFormat` before staging files,
   distinct from I/O errors (`.backendFailure`).
-- Calling `process(_:)` or `finish()` on a direct `InworldSoundIsolationExecutor`
-  after `finish()` fails with `.invalidState`.
+- Well-formed calls to `process(_:)` or `finish()` on a direct `InworldSoundIsolationExecutor`
+  after `finish()` fail with `.invalidState`
+  (`InworldSoundIsolationExecutor` still validates channel count and sample finiteness first,
+  and `SystemSoundIsolationExecutor` continues rendering).
 
 ## Development
 
