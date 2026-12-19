@@ -42,6 +42,21 @@ where Source.Element == AudioInput {
     let model: any SoundIsolationModel
     let sound: SoundIsolator.Sound
     let options: IsolationOptions
+    let capabilitiesSnapshot: SoundIsolationCapabilities?
+
+    init(
+        source: Source,
+        model: any SoundIsolationModel,
+        sound: SoundIsolator.Sound,
+        options: IsolationOptions,
+        capabilitiesSnapshot: SoundIsolationCapabilities? = nil
+    ) {
+        self.source = source
+        self.model = model
+        self.sound = sound
+        self.options = options
+        self.capabilitiesSnapshot = capabilitiesSnapshot
+    }
 
     /// Creates an iterator with a new executor that reads the source from its start.
     ///
@@ -53,7 +68,8 @@ where Source.Element == AudioInput {
                 sourceSequence: source,
                 model: model,
                 sound: sound,
-                options: options
+                options: options,
+                capabilitiesSnapshot: capabilitiesSnapshot
             )
         )
     }
@@ -65,6 +81,7 @@ where Source.Element == AudioInput {
             var sourceSequence: Source?
             var source: Source.AsyncIterator?
             var model: (any SoundIsolationModel)?
+            var capabilitiesSnapshot: SoundIsolationCapabilities?
             var validatedCapabilities: SoundIsolationCapabilities?
             let sound: SoundIsolator.Sound
             let options: IsolationOptions
@@ -80,18 +97,21 @@ where Source.Element == AudioInput {
                 sourceSequence: Source,
                 model: any SoundIsolationModel,
                 sound: SoundIsolator.Sound,
-                options: IsolationOptions
+                options: IsolationOptions,
+                capabilitiesSnapshot: SoundIsolationCapabilities?
             ) {
                 self.sourceSequence = sourceSequence
                 self.model = model
                 self.sound = sound
                 self.options = options
+                self.capabilitiesSnapshot = capabilitiesSnapshot
             }
 
             func releaseResources() {
                 sourceSequence = nil
                 source = nil
                 model = nil
+                capabilitiesSnapshot = nil
                 validatedCapabilities = nil
                 pipeline = nil
                 intake = nil
@@ -134,13 +154,30 @@ where Source.Element == AudioInput {
                             state.outputFormat = nil
                             return nil
                         }
-                        try model.validateSound(state.sound)
-                        state.validatedCapabilities = model.capabilities
+                        let capabilities = state.capabilitiesSnapshot ?? model.capabilities
+                        guard capabilities.sounds.contains(state.sound) else {
+                            throw SoundIsolationError.unsupportedSound(
+                                "The model does not isolate \(state.sound.rawValue)."
+                            )
+                        }
+                        state.validatedCapabilities = capabilities
                         state.hasStarted = true
-                        state.pipeline = IsolationPipeline(model: model, sound: state.sound, options: state.options)
-                        state.source = state.sourceSequence?.makeAsyncIterator()
+                        state.pipeline = IsolationPipeline(
+                            model: model,
+                            sound: state.sound,
+                            options: state.options,
+                            capabilities: capabilities
+                        )
+                        if let fileBuffers = state.sourceSequence as? AudioFileBuffers {
+                            state.source =
+                                fileBuffers.makeAsyncIterator(sound: state.sound, capabilities: capabilities)
+                                as? Source.AsyncIterator
+                        } else {
+                            state.source = state.sourceSequence?.makeAsyncIterator()
+                        }
                         state.sourceSequence = nil
                         state.model = nil
+                        state.capabilitiesSnapshot = nil
                     }
                     let input = try await state.source?.next(isolation: actor)
                     // A source such as `AsyncStream` returns `nil` when its task is cancelled.

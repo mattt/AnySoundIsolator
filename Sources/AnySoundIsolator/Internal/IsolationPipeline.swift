@@ -33,6 +33,7 @@ actor IsolationPipeline {
     private let model: any SoundIsolationModel
     private let sound: SoundIsolator.Sound
     private let options: IsolationOptions
+    private let capabilitiesSnapshot: SoundIsolationCapabilities?
     private var sampleRate: Double = 0
     private var lanes: [Lane] = []
     /// Input frames that have no output yet.
@@ -41,10 +42,16 @@ actor IsolationPipeline {
     private var delivered = 0
     private var isFinished = false
 
-    init(model: any SoundIsolationModel, sound: SoundIsolator.Sound, options: IsolationOptions) {
+    init(
+        model: any SoundIsolationModel,
+        sound: SoundIsolator.Sound,
+        options: IsolationOptions,
+        capabilities: SoundIsolationCapabilities? = nil
+    ) {
         self.model = model
         self.sound = sound
         self.options = options
+        self.capabilitiesSnapshot = capabilities
     }
 
     /// Takes the next frames of the input and returns the output that is ready.
@@ -124,7 +131,7 @@ actor IsolationPipeline {
     }
 
     private func configure(sampleRate: Double, channelCount: Int) async throws {
-        let capabilities = model.capabilities
+        let capabilities = capabilitiesSnapshot ?? model.capabilities
         let request = SoundIsolationRequest(sound: sound, sampleRate: sampleRate, channelCount: channelCount)
         try request.validate(for: capabilities)
         _ = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
@@ -200,6 +207,16 @@ actor IsolationPipeline {
             throw SoundIsolationError.invalidResult(
                 "The executor reports \(executor.channelCount) channels at \(executor.sampleRate) Hz "
                     + "and a latency of \(executor.latency) frames."
+            )
+        }
+        if capabilities.nativeSampleRates.supportsNatively(executor.sampleRate) == false {
+            throw SoundIsolationError.invalidResult(
+                "The executor runs at \(executor.sampleRate) Hz, which contradicts the model's declared native sample rates."
+            )
+        }
+        if capabilities.nativeChannels.supportsNatively(executor.channelCount) == false {
+            throw SoundIsolationError.invalidResult(
+                "The executor takes \(executor.channelCount) channels, which contradicts the model's declared native channels."
             )
         }
         let downmixes = executor.channelCount == 1 && channels.count > 1

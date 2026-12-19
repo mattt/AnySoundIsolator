@@ -169,8 +169,11 @@ public struct SoundIsolator: Sendable {
         afterClose: (@Sendable () -> Void)?
     ) async throws {
         try Task.checkCancellation()
-        // Check the sound before validating or opening any file.
-        try model.validateSound(sound)
+        // Capture capabilities once for this file isolation call and check the sound before opening any file.
+        let capabilities = model.capabilities
+        guard capabilities.sounds.contains(sound) else {
+            throw SoundIsolationError.unsupportedSound("The model does not isolate \(sound.rawValue).")
+        }
         // Check every location before any file is opened or created.
         let isolatedLocation = try AudioFile.destination(destination)
         let backgroundLocation = try background.map { try AudioFile.destination($0) }
@@ -194,7 +197,7 @@ public struct SoundIsolator: Sendable {
                 sound: sound,
                 sampleRate: format.sampleRate,
                 channelCount: Int(format.channelCount)
-            ).validate(for: model.capabilities)
+            ).validate(for: capabilities)
             try AudioFile.validateOutputFormat(format, for: isolatedLocation)
             if let backgroundLocation {
                 try AudioFile.validateOutputFormat(format, for: backgroundLocation)
@@ -214,7 +217,14 @@ public struct SoundIsolator: Sendable {
             if let backgroundFile { staged.append(backgroundFile) }
             // Read blocks from the same open file whose header was validated above.
             let fileBuffers = AudioFileBuffers(reader: reader, url: source)
-            for try await audio in streamIsolation(of: fileBuffers, options: options) {
+            let stream = IsolationStream(
+                source: fileBuffers,
+                model: model,
+                sound: sound,
+                options: options,
+                capabilitiesSnapshot: capabilities
+            )
+            for try await audio in stream {
                 try isolatedFile.write(audio.isolatedStorage)
                 try backgroundFile?.write(audio.background())
                 progress?.completedUnitCount =
@@ -248,15 +258,7 @@ public struct SoundIsolator: Sendable {
         contentsOf source: URL,
         options: IsolationOptions = IsolationOptions()
     ) -> some AsyncSequence<IsolatedAudio, any Error> & Sendable {
-        let sound = sound
-        let capabilities = model.capabilities
-        let buffers = AudioFileBuffers(url: source) { sampleRate, channelCount in
-            try SoundIsolationRequest(
-                sound: sound,
-                sampleRate: sampleRate,
-                channelCount: channelCount
-            ).validate(for: capabilities)
-        }
+        let buffers = AudioFileBuffers(url: source, validatesHeaderWithCapabilities: true)
         return streamIsolation(of: buffers, options: options)
     }
 
@@ -307,19 +309,22 @@ public struct SoundIsolator: Sendable {
         options: IsolationOptions = IsolationOptions()
     ) async throws -> IsolatedAudio {
         try Task.checkCancellation()
-        try model.validateSound(sound)
+        let capabilities = model.capabilities
+        guard capabilities.sounds.contains(sound) else {
+            throw SoundIsolationError.unsupportedSound("The model does not isolate \(sound.rawValue).")
+        }
         // Validate the buffer format against model capabilities before converting samples.
         try SoundIsolationRequest(
             sound: sound,
             sampleRate: buffer.format.sampleRate,
             channelCount: Int(buffer.format.channelCount)
-        ).validate(for: model.capabilities)
+        ).validate(for: capabilities)
         var intake = Intake()
         let samples = try intake.samples(from: buffer)
         let sampleRate = buffer.format.sampleRate
         let format = try PCM.floatFormat(matching: buffer.format)
 
-        let pipeline = IsolationPipeline(model: model, sound: sound, options: options)
+        let pipeline = IsolationPipeline(model: model, sound: sound, options: options, capabilities: capabilities)
         var pieces = try await pipeline.process(samples, sampleRate: sampleRate)
         try Task.checkCancellation()
         pieces += try await pipeline.finish()

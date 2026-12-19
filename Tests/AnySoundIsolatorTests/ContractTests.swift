@@ -521,6 +521,45 @@ import Testing
             (error as? SoundIsolationError)?.kind == .invalidResult
         }
         #expect(await badRateExecutors.value == 1)
+
+        // An executor whose rate or channel count contradicts declared native capabilities is `.invalidResult`
+        // before converters or remaining per-channel lanes are created.
+        let declaredStereo48 = SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .fixed(48_000),
+            nativeChannels: .exact(2),
+            resamplesOtherSampleRates: true,
+            supportsChannelPolicy: true
+        )
+        for (executorRate, executorChannels) in [(44_100.0, 1), (48_000.0, 1), (44_100.0, 2)] {
+            let count = Counter()
+            let contradictingModel = StandInModel(
+                sampleRate: executorRate,
+                channelCount: executorChannels,
+                customCapabilities: declaredStereo48,
+                executors: count
+            )
+            await #expect {
+                _ = try await SoundIsolator(model: contradictingModel).isolate(
+                    try TestAudio.buffer([mono48, mono48], sampleRate: 48_000),
+                    options: IsolationOptions(channelPolicy: .perChannel)
+                )
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .invalidResult
+            }
+            #expect(await count.value == 1)
+        }
+
+        // Unknown (`.runtimeDetermined`) native declarations still allow the executor's rate and channel count.
+        let unknownModel = StandInModel(
+            sampleRate: 44_100,
+            channelCount: 1,
+            customCapabilities: SoundIsolationCapabilities()
+        )
+        let unknownResult = try await SoundIsolator(model: unknownModel).isolate(
+            try TestAudio.buffer([mono48, mono48], sampleRate: 48_000)
+        )
+        #expect(unknownResult.buffer.frameLength == mono48.count)
     }
 
     // MARK: - Values that a caller or an engine supplies

@@ -698,6 +698,69 @@ import Testing
         #expect(await executors.value == 0)
     }
 
+    /// A file stream captures model capabilities when iteration starts (not when the sequence is created),
+    /// so empty and nonempty files see the same capabilities if the model changes in between.
+    @Test(arguments: [0, 1])
+    func fileStreamUsesIterationTimeCapabilitiesConsistently(frameCount: Int) async throws {
+        final class DynamicCapabilitiesModel: SoundIsolationModel {
+            let capabilitiesBox: Mutex<SoundIsolationCapabilities>
+            var availability: Availability<Never> { .available }
+            var capabilities: SoundIsolationCapabilities { capabilitiesBox.withLock { $0 } }
+
+            init(_ initial: SoundIsolationCapabilities) {
+                capabilitiesBox = Mutex(initial)
+            }
+
+            func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
+                try request.validate(for: capabilities)
+                return StandInExecutor(
+                    sampleRate: request.sampleRate,
+                    channelCount: request.channelCount,
+                    latency: 0,
+                    gain: 1,
+                    blockSize: 1,
+                    extraFrames: 0,
+                    afterProcess: nil,
+                    afterFinish: nil
+                )
+            }
+        }
+
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source44k.wav")
+        let samples = Array(TestAudio.voice(seconds: 0.1, sampleRate: 44_100).prefix(frameCount))
+        try TestAudio.write([samples], to: source, sampleRate: 44_100)
+
+        let model = DynamicCapabilitiesModel(
+            SoundIsolationCapabilities(
+                sounds: [.voice],
+                nativeSampleRates: .set([44_100, 48_000]),
+                nativeChannels: .exact(1),
+                resamplesOtherSampleRates: false,
+                supportsChannelPolicy: true
+            )
+        )
+        let stream = SoundIsolator(model: model).streamIsolation(contentsOf: source)
+
+        // Drop 44.1 kHz support after creating the sequence and before iterating.
+        model.capabilitiesBox.withLock {
+            $0 = SoundIsolationCapabilities(
+                sounds: [.voice],
+                nativeSampleRates: .fixed(48_000),
+                nativeChannels: .exact(1),
+                resamplesOtherSampleRates: false,
+                supportsChannelPolicy: true
+            )
+        }
+
+        await #expect {
+            for try await _ in stream {}
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+    }
+
     /// Reusing one open `AudioFileReader` keeps reading the originally checked file even if the path is replaced.
     @Test func sharedReaderReadsOriginalOpenFileAfterPathReplacement() async throws {
         let directory = try TestAudio.temporaryDirectory()

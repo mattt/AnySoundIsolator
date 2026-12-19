@@ -32,21 +32,28 @@ struct AudioFileBuffers: AsyncSequence, Sendable {
     /// Optional validation run on the file's format as soon as the header is opened, even for empty files.
     private let validateFormat: (@Sendable (Double, Int) throws -> Void)?
 
+    /// Whether iteration validates the opened file header against the capability snapshot captured by ``IsolationStream``.
+    private let validatesHeaderWithCapabilities: Bool
+
     /// Creates a sequence of a file's audio.
     ///
     /// - Parameters:
     ///   - url: The location of an audio file.
     ///   - blockSize: The largest number of frames in one input.
+    ///   - validatesHeaderWithCapabilities: Whether ``IsolationStream`` injects its per-iteration capability snapshot
+    ///     for file-header validation.
     ///   - validateFormat: Optional format validation run on the open file's header before reading blocks.
     init(
         url: URL,
         blockSize: AVAudioFrameCount = 32_768,
+        validatesHeaderWithCapabilities: Bool = false,
         validateFormat: (@Sendable (Double, Int) throws -> Void)? = nil
     ) {
         precondition(blockSize > 0, "The block size must be positive.")
         self.url = url
         self.blockSize = blockSize
         self.sharedReader = nil
+        self.validatesHeaderWithCapabilities = validatesHeaderWithCapabilities
         self.validateFormat = validateFormat
     }
 
@@ -56,6 +63,7 @@ struct AudioFileBuffers: AsyncSequence, Sendable {
         self.url = url
         self.blockSize = blockSize
         self.sharedReader = reader
+        self.validatesHeaderWithCapabilities = false
         self.validateFormat = nil
     }
 
@@ -65,6 +73,28 @@ struct AudioFileBuffers: AsyncSequence, Sendable {
             return AsyncIterator(url: url, blockSize: blockSize, reader: sharedReader)
         }
         return AsyncIterator(url: url, blockSize: blockSize, validateFormat: validateFormat)
+    }
+
+    /// Creates an iterator that validates the opened file header against one per-iteration capability snapshot.
+    func makeAsyncIterator(
+        sound: SoundIsolator.Sound,
+        capabilities: SoundIsolationCapabilities
+    ) -> AsyncIterator {
+        if let sharedReader {
+            return AsyncIterator(url: url, blockSize: blockSize, reader: sharedReader)
+        }
+        guard validatesHeaderWithCapabilities else {
+            return AsyncIterator(url: url, blockSize: blockSize, validateFormat: validateFormat)
+        }
+        let customValidate = validateFormat
+        return AsyncIterator(url: url, blockSize: blockSize) { sampleRate, channelCount in
+            try SoundIsolationRequest(
+                sound: sound,
+                sampleRate: sampleRate,
+                channelCount: channelCount
+            ).validate(for: capabilities)
+            try customValidate?(sampleRate, channelCount)
+        }
     }
 
     /// Reads the file one block at a time.
