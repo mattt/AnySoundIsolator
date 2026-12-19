@@ -305,6 +305,7 @@
         nonisolated let latency = 0
         private let runtime: InworldRuntime
         private var assembler: InworldWindowAssembler
+        private var isFinished = false
         /// The queue of calls, which admits one call at a time.
         nonisolated let admission = Admission()
 
@@ -327,6 +328,9 @@
             }
             try await admission.enter()
             defer { admission.leave() }
+            guard !isFinished else {
+                throw SoundIsolationError.invalidState("The Inworld executor already finished.")
+            }
             // The assembler is a value, so a copy is the state to return to.
             let before = assembler
             do {
@@ -350,6 +354,9 @@
         func finish() async throws -> AudioSamples {
             try await admission.enter()
             defer { admission.leave() }
+            guard !isFinished else {
+                throw SoundIsolationError.invalidState("The Inworld executor already finished.")
+            }
             try Task.checkCancellation()
             var voice: [Float]?
             if let window = assembler.lastWindow() {
@@ -358,6 +365,7 @@
             }
             await runtime.releaseBuffers()
             try Task.checkCancellation()
+            isFinished = true
             let ready = assembler.finish(voice)
             return AudioSamples(equalChannels: [ready])
         }

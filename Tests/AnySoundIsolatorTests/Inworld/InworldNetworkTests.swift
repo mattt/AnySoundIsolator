@@ -289,6 +289,45 @@
             #expect(tail.count == 4)
         }
 
+        /// A queued `process(_:)` or second `finish()` that runs after `finish()` is rejected with `invalidState`
+        /// instead of slicing an empty window assembler buffer.
+        @Test func callsAfterFinishAreRejectedWithoutTrapping() async throws {
+            let runtime = await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { $0 }
+            let executor = InworldSoundIsolationExecutor(runtime: runtime)
+
+            // Feed one full window (8 samples -> 6 emitted, 2 held).
+            let firstWindow = try AudioSamples(channels: [[1, 2, 3, 4, 5, 6, 7, 8]])
+            #expect(try await executor.process(firstWindow).frameCount == 6)
+
+            // Hold admission, queue `finish()`, then queue `process(_:)` with one hop (6 samples).
+            try await executor.admission.enter()
+            var isHeld = true
+            defer { if isHeld { executor.admission.leave() } }
+
+            let finishTask = Task { try await executor.finish() }
+            try await waitUntil("finish is queued") { executor.admission.waitingCount == 1 }
+            let extraHop = try AudioSamples(channels: [[9, 10, 11, 12, 13, 14]])
+            let processTask = Task { try await executor.process(extraHop) }
+            try await waitUntil("process is queued behind finish") { executor.admission.waitingCount == 2 }
+
+            executor.admission.leave()
+            isHeld = false
+
+            let tail = try await finishTask.value
+            #expect(tail.frameCount == 2)
+
+            await #expect {
+                _ = try await processTask.value
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .invalidState
+            }
+            await #expect {
+                _ = try await executor.finish()
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .invalidState
+            }
+        }
+
         /// Callers that ask for one checkpoint at the same time share one load,
         /// and they wait for it without a lock.
         @Test func callersForOneCheckpointShareOneLoad() async throws {
