@@ -412,7 +412,12 @@ import Testing
         } throws: { error in
             (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
         }
-        // 44.1 kHz mono also fails before executor creation.
+        // 44.1 kHz mono also fails before executor creation (for both 0-frame and non-empty buffers).
+        await #expect {
+            _ = try await strictIsolator.isolate(try TestAudio.buffer([[]], sampleRate: 44_100))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
         await #expect {
             _ = try await strictIsolator.isolate(try TestAudio.buffer([mono44], sampleRate: 44_100))
         } throws: { error in

@@ -1,6 +1,12 @@
 import AVFoundation
 import AudioToolbox
 
+/// The metadata read from an open audio file's header.
+struct AudioFileHeader: @unchecked Sendable {
+    let length: AVAudioFramePosition
+    let format: AVAudioFormat
+}
+
 /// The audio of a file as a sequence of inputs for a stream.
 ///
 /// The sequence opens the file when iteration starts and reads it one block at a time,
@@ -20,20 +26,45 @@ struct AudioFileBuffers: AsyncSequence, Sendable {
     /// The largest number of frames in one input.
     let blockSize: AVAudioFrameCount
 
+    /// Optional pre-opened reader, used by `isolate(contentsOf:)` so header checks and block reads share one open file.
+    private let sharedReader: AudioFileReader?
+
+    /// Optional validation run on the file's format as soon as the header is opened, even for empty files.
+    private let validateFormat: (@Sendable (Double, Int) throws -> Void)?
+
     /// Creates a sequence of a file's audio.
     ///
     /// - Parameters:
     ///   - url: The location of an audio file.
     ///   - blockSize: The largest number of frames in one input.
-    init(url: URL, blockSize: AVAudioFrameCount = 32_768) {
+    ///   - validateFormat: Optional format validation run on the open file's header before reading blocks.
+    init(
+        url: URL,
+        blockSize: AVAudioFrameCount = 32_768,
+        validateFormat: (@Sendable (Double, Int) throws -> Void)? = nil
+    ) {
         precondition(blockSize > 0, "The block size must be positive.")
         self.url = url
         self.blockSize = blockSize
+        self.sharedReader = nil
+        self.validateFormat = validateFormat
+    }
+
+    /// Creates a sequence backed by an already-open reader.
+    init(reader: AudioFileReader, url: URL, blockSize: AVAudioFrameCount = 32_768) {
+        precondition(blockSize > 0, "The block size must be positive.")
+        self.url = url
+        self.blockSize = blockSize
+        self.sharedReader = reader
+        self.validateFormat = nil
     }
 
     /// Creates an iterator that opens the file and reads it from its start.
     func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(url: url, blockSize: blockSize)
+        if let sharedReader {
+            return AsyncIterator(url: url, blockSize: blockSize, reader: sharedReader)
+        }
+        return AsyncIterator(url: url, blockSize: blockSize, validateFormat: validateFormat)
     }
 
     /// Reads the file one block at a time.
@@ -53,11 +84,23 @@ struct AudioFileBuffers: AsyncSequence, Sendable {
         init(
             url: URL,
             blockSize: AVAudioFrameCount,
-            queue: DispatchSerialQueue = DispatchSerialQueue(label: "AnySoundIsolator.AudioFileBuffers")
+            queue: DispatchSerialQueue = DispatchSerialQueue(label: "AnySoundIsolator.AudioFileBuffers"),
+            validateFormat: (@Sendable (Double, Int) throws -> Void)? = nil
         ) {
             self.url = url
             self.blockSize = blockSize
-            self.reader = AudioFileReader(url: url, blockSize: blockSize, queue: queue)
+            self.reader = AudioFileReader(
+                url: url,
+                blockSize: blockSize,
+                queue: queue,
+                validateFormat: validateFormat
+            )
+        }
+
+        init(url: URL, blockSize: AVAudioFrameCount, reader: AudioFileReader) {
+            self.url = url
+            self.blockSize = blockSize
+            self.reader = reader
         }
 
         /// Reads the next block of the file.
@@ -102,19 +145,44 @@ actor AudioFileReader {
     private let url: URL
     private let blockSize: AVAudioFrameCount
     private let queue: DispatchSerialQueue
+    private let validateFormat: (@Sendable (Double, Int) throws -> Void)?
     private var file: AVAudioFile?
+    private var hasValidatedHeader = false
     private var isFinished = false
 
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    init(url: URL, blockSize: AVAudioFrameCount, queue: DispatchSerialQueue) {
+    init(
+        url: URL,
+        blockSize: AVAudioFrameCount,
+        queue: DispatchSerialQueue = DispatchSerialQueue(label: "AnySoundIsolator.AudioFileBuffers"),
+        validateFormat: (@Sendable (Double, Int) throws -> Void)? = nil
+    ) {
         self.url = url
         self.blockSize = blockSize
         self.queue = queue
+        self.validateFormat = validateFormat
     }
 
     deinit {
         file?.close()
+    }
+
+    /// Opens the file if not yet open and returns its header metadata.
+    func openHeader() throws -> AudioFileHeader {
+        try Task.checkCancellation()
+        do {
+            let file = try openIfNeeded()
+            return AudioFileHeader(length: file.length, format: file.processingFormat)
+        } catch {
+            finish()
+            throw error
+        }
+    }
+
+    /// Explicitly closes the open file and marks the reader finished.
+    func close() {
+        finish()
     }
 
     /// Reads the next block, or returns `nil` at the end of the file.
@@ -133,10 +201,20 @@ actor AudioFileReader {
         }
     }
 
+    private func openIfNeeded() throws -> AVAudioFile {
+        if let file { return file }
+        let opened = try AudioFile.open(url)
+        self.file = opened
+        if !hasValidatedHeader {
+            hasValidatedHeader = true
+            try validateFormat?(opened.processingFormat.sampleRate, Int(opened.processingFormat.channelCount))
+        }
+        return opened
+    }
+
     private func readBlock() throws -> AudioInput? {
         try Task.checkCancellation()
-        let file = try self.file ?? AudioFile.open(url)
-        self.file = file
+        let file = try openIfNeeded()
         // One read can return fewer frames than the block size before the end of the file,
         // so the end is the file's length, not a short read.
         guard file.framePosition < file.length else { return nil }

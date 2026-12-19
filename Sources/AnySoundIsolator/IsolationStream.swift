@@ -61,6 +61,7 @@ where Source.Element == AudioInput {
         private var sourceSequence: Source?
         private var source: Source.AsyncIterator?
         private var model: (any SoundIsolationModel)?
+        private var validatedCapabilities: SoundIsolationCapabilities?
         private let sound: SoundIsolator.Sound
         private var pipeline: IsolationPipeline?
         private var intake: Intake? = Intake()
@@ -85,6 +86,7 @@ where Source.Element == AudioInput {
             sourceSequence = nil
             source = nil
             model = nil
+            validatedCapabilities = nil
             pipeline = nil
             intake = nil
         }
@@ -106,6 +108,7 @@ where Source.Element == AudioInput {
                     try Task.checkCancellation()
                     if !hasValidated {
                         try model?.validateSound(sound)
+                        validatedCapabilities = model?.capabilities
                         hasValidated = true
                         source = sourceSequence?.makeAsyncIterator()
                         sourceSequence = nil
@@ -121,6 +124,13 @@ where Source.Element == AudioInput {
                             releaseResources()
                             outputFormat = nil
                             return nil
+                        }
+                        if currentIntake.format == nil, let capabilities = validatedCapabilities {
+                            try SoundIsolationRequest(
+                                sound: sound,
+                                sampleRate: input.storage.format.sampleRate,
+                                channelCount: Int(input.storage.format.channelCount)
+                            ).validate(for: capabilities)
                         }
                         let samples = try currentIntake.samples(from: input.storage)
                         intake = currentIntake

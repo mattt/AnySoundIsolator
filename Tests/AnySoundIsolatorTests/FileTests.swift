@@ -573,6 +573,84 @@ import Testing
         }
     }
 
+    /// Both 0-frame and 1-frame files with an unsupported rate are rejected before staging or executor creation,
+    /// preserving existing destinations for file isolation and failing for empty file streams too.
+    @Test(arguments: [0, 1])
+    func unsupportedRateFileIsRejectedBeforeStaging(frameCount: Int) async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source44k.wav")
+        let samples = Array(TestAudio.voice(seconds: 0.1, sampleRate: 44_100).prefix(frameCount))
+        try TestAudio.write([samples], to: source, sampleRate: 44_100)
+
+        let voice = directory.appending(path: "voice.wav")
+        let background = directory.appending(path: "background.wav")
+        let keptVoice = Data("Existing voice.".utf8)
+        let keptBackground = Data("Existing background.".utf8)
+        try keptVoice.write(to: voice)
+        try keptBackground.write(to: background)
+
+        let executors = Counter()
+        let fixed48NoResample = SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .fixed(48_000),
+            nativeChannels: .exact(1),
+            resamplesOtherSampleRates: false,
+            supportsChannelPolicy: true
+        )
+        let isolator = SoundIsolator(
+            model: StandInModel(
+                sampleRate: 48_000,
+                channelCount: 1,
+                customCapabilities: fixed48NoResample,
+                executors: executors
+            )
+        )
+
+        await #expect {
+            try await isolator.isolate(contentsOf: source, to: voice, background: background)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await executors.value == 0)
+        #expect(try Data(contentsOf: voice) == keptVoice)
+        #expect(try Data(contentsOf: background) == keptBackground)
+        #expect(try Self.names(in: directory) == ["background.wav", "source44k.wav", "voice.wav"])
+
+        // File streaming also rejects an empty or 1-frame file whose header violates model capabilities.
+        await #expect {
+            for try await _ in isolator.streamIsolation(contentsOf: source) {}
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await executors.value == 0)
+    }
+
+    /// Reusing one open `AudioFileReader` keeps reading the originally checked file even if the path is replaced.
+    @Test func sharedReaderReadsOriginalOpenFileAfterPathReplacement() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let original = TestAudio.voice(seconds: 0.2, sampleRate: 48_000, seed: 1)
+        let replacement = TestAudio.voice(seconds: 0.2, sampleRate: 44_100, seed: 2)
+        try TestAudio.write([original], to: source, sampleRate: 48_000)
+
+        let reader = AudioFileReader(url: source, blockSize: 4_096)
+        let header = try await reader.openHeader()
+        #expect(header.format.sampleRate == 48_000)
+
+        // Replace the file at `source` atomically with a different sample rate and audio.
+        let temp = directory.appending(path: "replacement.wav")
+        try TestAudio.write([replacement], to: temp, sampleRate: 44_100)
+        _ = try FileManager.default.replaceItemAt(source, withItemAt: temp)
+
+        let isolator = SoundIsolator(model: StandInModel(gain: 1))
+        let result = try await TestAudio.collect(
+            isolator.streamIsolation(of: AudioFileBuffers(reader: reader, url: source))
+        )
+        #expect(result.isolated == [original])
+    }
+
     /// Two new names that the volume treats as one name are one destination,
     /// because the second move would replace the first.
     @Test func namesThatTheVolumeTreatsAsOneAreOneFile() async throws {
