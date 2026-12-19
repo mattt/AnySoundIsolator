@@ -33,5 +33,26 @@ struct ModelOptions: ParsableArguments {
     }
 }
 
-extension SystemSoundIsolationModel.Quality: ExpressibleByArgument {}
-extension IsolationOptions.ChannelPolicy: ExpressibleByArgument {}
+extension SystemSoundIsolationModel.Quality: ExpressibleByArgument {
+    public init?(argument: String) {
+        switch argument {
+        case "high": self = .high
+        case "standard": self = .standard
+        default: return nil
+        }
+    }
+
+    public static var allValueStrings: [String] { ["high", "standard"] }
+}
+
+extension IsolationOptions.ChannelPolicy: ExpressibleByArgument {
+    public init?(argument: String) {
+        switch argument {
+        case "downmix": self = .downmix
+        case "perChannel": self = .perChannel
+        default: return nil
+        }
+    }
+
+    public static var allValueStrings: [String] { ["downmix", "perChannel"] }
+}

@@ -18,16 +18,26 @@ import CoreMedia
 /// After a downmix, ``buffer`` has the same samples in every channel,
 /// and the background keeps the differences between the channels of ``source``.
 ///
-/// The value owns its buffers: the package makes them, or the initializer copies yours,
+/// The value keeps its buffers private: the package makes them, or the initializer copies yours,
 /// and the package does not change them afterward.
-/// The buffers are objects that can change, and the type does not prevent that.
-/// Do not change them if you share the value between tasks.
+/// Reading ``buffer`` or ``source`` returns an independent copy,
+/// so tasks can share an `IsolatedAudio` value and modify the buffers they obtain without racing.
 public struct IsolatedAudio: @unchecked Sendable {
-    /// The isolated sound.
-    public let buffer: AVAudioPCMBuffer
+    /// The package's private immutable isolated buffer.
+    let isolatedStorage: AVAudioPCMBuffer
 
-    /// The frames of the input that ``buffer`` was isolated from.
-    public let source: AVAudioPCMBuffer
+    /// The package's private immutable source buffer.
+    let sourceStorage: AVAudioPCMBuffer
+
+    /// An independent copy of the isolated sound.
+    public var buffer: AVAudioPCMBuffer {
+        PCM.copy(of: isolatedStorage)
+    }
+
+    /// An independent copy of the input frames that ``buffer`` was isolated from.
+    public var source: AVAudioPCMBuffer {
+        PCM.copy(of: sourceStorage)
+    }
 
     /// The position of the first frame on the input's timeline,
     /// counted in frames from the start of the stream or file.
@@ -37,14 +47,8 @@ public struct IsolatedAudio: @unchecked Sendable {
     ///
     /// Both buffers must hold deinterleaved Float32 audio
     /// with the same sample rate, channel count, and length.
-    /// Another format stops the program, because the mix of the two buffers would be wrong.
-    /// The initializer copies the samples, so you can reuse the buffers afterward.
-    ///
-    /// - Parameters:
-    ///   - buffer: The isolated sound, as deinterleaved Float32 audio.
-    ///   - source: The input frames, in the same format and with the same length.
-    ///   - framePosition: The position of the first frame on the input's timeline.
-    public init(buffer: AVAudioPCMBuffer, source: AVAudioPCMBuffer, framePosition: AVAudioFramePosition) {
+    /// The initializer copies the samples, so the caller can reuse the buffers afterward.
+    init(buffer: AVAudioPCMBuffer, source: AVAudioPCMBuffer, framePosition: AVAudioFramePosition) {
         self.init(owning: PCM.copy(of: buffer), source: PCM.copy(of: source), framePosition: framePosition)
     }
 
@@ -64,8 +68,8 @@ public struct IsolatedAudio: @unchecked Sendable {
                 "The buffers must hold deinterleaved Float32 samples."
             )
         }
-        self.buffer = buffer
-        self.source = source
+        self.isolatedStorage = buffer
+        self.sourceStorage = source
         self.framePosition = framePosition
     }
 
@@ -76,9 +80,11 @@ public struct IsolatedAudio: @unchecked Sendable {
     /// so the error does not grow with the length of the recording,
     /// and each piece starts where the piece before it ends.
     public var timeRange: CMTimeRange {
-        let sampleRate = buffer.format.sampleRate
+        let sampleRate = isolatedStorage.format.sampleRate
         // A position is any 64-bit value, so the end stops at the largest one.
-        let (sum, overflows) = framePosition.addingReportingOverflow(AVAudioFramePosition(buffer.frameLength))
+        let (sum, overflows) = framePosition.addingReportingOverflow(
+            AVAudioFramePosition(isolatedStorage.frameLength)
+        )
         return CMTimeRange(
             start: Self.time(ofFrame: framePosition, sampleRate: sampleRate),
             end: Self.time(ofFrame: overflows ? .max : sum, sampleRate: sampleRate)
@@ -107,28 +113,35 @@ public struct IsolatedAudio: @unchecked Sendable {
     ///
     /// - Parameter backgroundLevel: The gain of the background, from 0 through 1.
     /// - Returns: A new buffer in the format of ``buffer``.
-    public func mixed(backgroundLevel: Float) -> AVAudioPCMBuffer {
-        mixed(backgroundLevel: backgroundLevel, isolatedLevel: 1)
+    /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unsupportedConfiguration``
+    ///   when `backgroundLevel` is not finite or lies outside `0 ... 1`.
+    public func mixed(backgroundLevel: Float) throws -> AVAudioPCMBuffer {
+        guard backgroundLevel.isFinite, (0 ... 1).contains(backgroundLevel) else {
+            throw SoundIsolationError.unsupportedConfiguration(
+                "The background level must be finite and between 0 and 1; got \(backgroundLevel)."
+            )
+        }
+        return mixed(backgroundLevel: backgroundLevel, isolatedLevel: 1)
     }
 
     /// Returns `isolatedLevel * buffer + backgroundLevel * (source - buffer)`.
     private func mixed(backgroundLevel: Float, isolatedLevel: Float) -> AVAudioPCMBuffer {
-        let frameCount = vDSP_Length(buffer.frameLength)
+        let frameCount = vDSP_Length(isolatedStorage.frameLength)
         guard
             let result = AVAudioPCMBuffer(
-                pcmFormat: buffer.format,
-                frameCapacity: max(buffer.frameLength, 1)
+                pcmFormat: isolatedStorage.format,
+                frameCapacity: max(isolatedStorage.frameLength, 1)
             ),
-            let isolated = buffer.floatChannelData,
-            let original = source.floatChannelData,
+            let isolated = isolatedStorage.floatChannelData,
+            let original = sourceStorage.floatChannelData,
             let output = result.floatChannelData
         else {
             preconditionFailure("An audio buffer could not be allocated.")
         }
-        result.frameLength = buffer.frameLength
+        result.frameLength = isolatedStorage.frameLength
         var sourceGain = backgroundLevel
         var isolatedGain = isolatedLevel - backgroundLevel
-        for channel in 0 ..< Int(buffer.format.channelCount) {
+        for channel in 0 ..< Int(isolatedStorage.format.channelCount) {
             vDSP_vsmsma(
                 original[channel],
                 1,

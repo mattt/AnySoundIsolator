@@ -15,8 +15,8 @@ import AudioToolbox
 ///
 /// - **Sample rate.** The audio unit runs at the input's sample rate.
 ///   The package tests 8, 16, 44.1, 48, and 96 kHz.
-///   If the unit refuses a rate, isolation throws
-///   ``SoundIsolationError/unsupportedConfiguration(_:)``.
+///   If the unit refuses a rate, isolation throws a ``SoundIsolationError`` with kind
+///   ``SoundIsolationError/Kind/unsupportedAudioFormat``.
 /// - **Mono and stereo.** One or two channels go to the audio unit together.
 ///   The unit processes two channels jointly, so the left output depends on the right input.
 /// - **More channels.** With three or more channels, the model takes one channel,
@@ -41,15 +41,31 @@ import AudioToolbox
 /// Do not compare the model's output sample for sample.
 public struct SystemSoundIsolationModel: SoundIsolationModel {
     /// The voice isolation that the audio unit performs.
-    public enum Quality: String, Sendable, CaseIterable {
+    ///
+    /// More qualities can be added in future minor releases, so compare values rather than switching exhaustively.
+    public struct Quality: Sendable, Hashable, CustomStringConvertible {
+        private enum Kind: String, Sendable, Hashable {
+            case high
+            case standard
+        }
+
+        private let kind: Kind
+
+        private init(_ kind: Kind) {
+            self.kind = kind
+        }
+
+        /// The name of the quality setting.
+        public var description: String { kind.rawValue }
+
         /// The audio unit's high-quality voice model, with a delay of about 93 ms.
-        case high
+        public static let high = Quality(.high)
 
         /// The audio unit's standard voice model, with a delay of about 56 ms.
-        case standard
+        public static let standard = Quality(.standard)
 
         var soundType: Int {
-            switch self {
+            switch kind {
             case .high: kAUSoundIsolationSoundType_HighQualityVoice
             case .standard: kAUSoundIsolationSoundType_Voice
             }
@@ -57,9 +73,18 @@ public struct SystemSoundIsolationModel: SoundIsolationModel {
     }
 
     /// A reason for which the system model is unavailable.
-    public enum UnavailableReason: Sendable, Hashable {
+    ///
+    /// More reasons can be added in future minor releases, so compare values rather than switching exhaustively.
+    public struct UnavailableReason: Sendable, Hashable, CustomStringConvertible {
+        /// A description of the reason.
+        public let description: String
+
+        private init(_ description: String) {
+            self.description = description
+        }
+
         /// The operating system has no sound isolation audio unit.
-        case audioUnitNotFound
+        public static let audioUnitNotFound = UnavailableReason("audioUnitNotFound")
     }
 
     /// The voice isolation that the audio unit performs.
@@ -77,28 +102,39 @@ public struct SystemSoundIsolationModel: SoundIsolationModel {
         SoundIsolationUnit.isInstalled ? .available : .unavailable(.audioUnitNotFound)
     }
 
+    /// Voice only, at sample rates probed by the audio unit, with native mono and stereo support.
+    public var capabilities: SoundIsolationCapabilities {
+        SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .runtimeDetermined,
+            nativeChannels: .range(1 ... 2),
+            resamplesOtherSampleRates: false,
+            supportsChannelPolicy: true
+        )
+    }
+
     /// Makes an executor that runs one audio unit at the input's sample rate.
     ///
     /// The executor takes the input's channels when there are one or two, and one channel otherwise.
+    /// If a direct call to ``SoundIsolationExecutor/process(_:)`` is cancelled after the first render block
+    /// has started, the audio unit has already consumed part of the input and its timeline cannot be rewound;
+    /// create a new executor rather than reusing the cancelled one.
     ///
     /// - Parameter request: The sound to isolate and the format of the input.
-    /// - Throws: ``SoundIsolationError/unavailableModel(_:)`` when the system has no audio unit,
-    ///   ``SoundIsolationError/unsupportedConfiguration(_:)`` when the model does not isolate the sound
-    ///   or the unit refuses the format,
-    ///   or ``SoundIsolationError/backendFailure(underlying:)`` with the unit's status
+    /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unavailableModel``
+    ///   when the system has no audio unit, ``SoundIsolationError/Kind/unsupportedSound`` when the model does not
+    ///   isolate the sound, ``SoundIsolationError/Kind/unsupportedAudioFormat`` when the unit refuses the format,
+    ///   or ``SoundIsolationError/Kind/backendFailure`` with the unit's status
     ///   when the unit fails to start for a format that it accepts.
     public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
-        // The isolator checks the sound before it asks; a direct caller may not.
-        guard supportedSounds.contains(request.sound) else {
-            throw SoundIsolationError.unsupportedConfiguration(
-                "The model cannot isolate the sound \"\(request.sound.rawValue)\"."
-            )
-        }
+        // The isolator checks the request before it asks; a direct caller may not.
+        try request.validate(for: capabilities)
         guard SoundIsolationUnit.isInstalled else {
             throw SoundIsolationError.unavailableModel(
                 "This system has no sound isolation audio unit."
             )
         }
+        try Task.checkCancellation()
         // The unit takes one or two channels. For more, the isolator applies its channel policy.
         return try SystemSoundIsolationExecutor(
             sampleRate: request.sampleRate,
@@ -151,6 +187,6 @@ actor SystemSoundIsolationExecutor: SoundIsolationExecutor {
 
     /// Renders silence until the unit has returned the frames that it delayed.
     func finish() throws -> AudioSamples {
-        try unit.render(AudioSamples(channelCount: channelCount), frameCount: latency)
+        try unit.render(AudioSamples(uncheckedChannelCount: channelCount), frameCount: latency)
     }
 }

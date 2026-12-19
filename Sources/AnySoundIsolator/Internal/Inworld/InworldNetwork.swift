@@ -31,14 +31,16 @@
             ///   - shape: The size of each dimension, or `nil` for a dimension of any positive size.
             func callAsFunction(_ name: String, shape: [Int?]) throws -> MLXArray {
                 guard let array = arrays[name] else {
-                    throw SoundIsolationError.invalidResult("The Inworld checkpoint has no weight named \(name).")
+                    throw SoundIsolationError.unsupportedCheckpoint(
+                        "The Inworld checkpoint has no weight named \(name)."
+                    )
                 }
                 let actual = array.shape
                 guard actual.count == shape.count,
                     zip(actual, shape).allSatisfy({ size, expected in size > 0 && (expected ?? size) == size })
                 else {
                     let expected = shape.map { $0.map(String.init) ?? "any" }.joined(separator: ", ")
-                    throw SoundIsolationError.unsupportedConfiguration(
+                    throw SoundIsolationError.unsupportedCheckpoint(
                         "The Inworld checkpoint is not supported: "
                             + "the weight \(name) has the shape \(actual), not [\(expected)]."
                     )

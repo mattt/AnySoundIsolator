@@ -40,8 +40,7 @@ import Testing
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: directory.appending(path: "voice.wav"))
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["source.\(type)"])
     }
@@ -75,6 +74,20 @@ import Testing
         }
         #expect(progress.totalUnitCount == 120_000)
         #expect(progress.completedUnitCount == 120_000)
+
+        // File streaming returns a sendable async sequence that can be consumed from a detached task.
+        let stream = isolator.streamIsolation(
+            contentsOf: source,
+            options: IsolationOptions(channelPolicy: .perChannel)
+        )
+        let streamedFrames = try await Task.detached {
+            var total: AVAudioFrameCount = 0
+            for try await audio in stream {
+                total += audio.buffer.frameLength
+            }
+            return total
+        }.value
+        #expect(streamedFrames == 120_000)
     }
 
     @Test(.knownStartFailure) func systemModelIsolatesAFile() async throws {
@@ -172,8 +185,7 @@ import Testing
         await #expect {
             try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: source)
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .unsupportedOutput
         }
         #expect(try await TestAudio.read(source) == [samples])
     }
@@ -187,25 +199,44 @@ import Testing
 
         let voice = directory.appending(path: "voice.wav")
         let background = directory.appending(path: "background.wav")
-        await #expect(throws: SoundIsolationError.self) {
+        await #expect {
             try await isolator.isolate(contentsOf: source, to: voice, background: background)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
         }
         #expect(try Self.names(in: directory) == ["source.wav"])
+
+        // A missing source or an empty source still rejects an unsupported sound and preserves existing files.
+        let existing = Data("Keep me.".utf8)
+        try existing.write(to: voice)
+        let empty = directory.appending(path: "empty.wav")
+        try TestAudio.write([[]], to: empty)
+        await #expect {
+            try await isolator.isolate(contentsOf: empty, to: voice)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+        await #expect {
+            try await isolator.isolate(contentsOf: directory.appending(path: "missing.wav"), to: voice)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+        #expect(try Data(contentsOf: voice) == existing)
+        try FileManager.default.removeItem(at: voice)
+        try FileManager.default.removeItem(at: empty)
 
         // An output type that the isolator cannot write is an error before any work.
         await #expect {
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: directory.appending(path: "voice.mp3"))
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .unsupportedOutput
         }
         await #expect {
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: directory.appending(path: "missing.wav"), to: voice)
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         #expect(try Self.names(in: directory) == ["source.wav"])
     }
@@ -225,9 +256,8 @@ import Testing
         return (directory, source, Data("Notes that the isolator must keep.".utf8))
     }
 
-    private static func isUnsupportedConfiguration(_ error: any Error) -> Bool {
-        guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-        return true
+    private static func isUnsupportedOutput(_ error: any Error) -> Bool {
+        (error as? SoundIsolationError)?.kind == .unsupportedOutput
     }
 
     @Test func refusedOutputKeepsAnExistingFile() async throws {
@@ -253,7 +283,7 @@ import Testing
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: directory.appending(path: "voice.mp3"), background: background)
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         #expect(try Data(contentsOf: background) == text)
         #expect(try Self.names(in: directory) == ["background.wav", "source.wav"])
@@ -265,7 +295,7 @@ import Testing
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: voice, background: directory.appending(path: "background.txt"))
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         #expect(try Data(contentsOf: voice) == text)
     }
@@ -283,14 +313,14 @@ import Testing
         await #expect {
             try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: output)
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         // A directory is kept as a background also, and the output is not started.
         await #expect {
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: background, background: output)
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         #expect(try Data(contentsOf: kept) == text)
         #expect(try Self.names(in: directory) == [name, "source.wav"])
@@ -317,8 +347,7 @@ import Testing
             try await SoundIsolator(model: model)
                 .isolate(contentsOf: source, to: voice, background: background, progress: progress)
         } throws: { error in
-            guard case SoundIsolationError.backendFailure = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .backendFailure
         }
         #expect(progress.completedUnitCount > 0)
         #expect(temporaryFiles.withLock { $0.count } == 2)
@@ -349,6 +378,46 @@ import Testing
         #expect(progress.completedUnitCount > 0)
         #expect(try Data(contentsOf: voice) == text)
         #expect(try Self.names(in: directory) == ["source.wav", "voice.wav"])
+
+        // A call that is already cancelled on entry does not open or stage files.
+        let beforeStart = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await SoundIsolator(model: StandInModel())
+                .isolate(
+                    contentsOf: directory.appending(path: "missing.wav"),
+                    to: voice,
+                    background: background
+                )
+        }
+        await #expect(throws: CancellationError.self) { try await beforeStart.value }
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Self.names(in: directory) == ["source.wav", "voice.wav"])
+
+        // Cancellation during `finish()` prevents replacing either destination.
+        let cancelAtEnd = StandInModel(afterFinish: { withUnsafeCurrentTask { $0?.cancel() } })
+        let duringFinish = Task {
+            try await SoundIsolator(model: cancelAtEnd)
+                .isolate(contentsOf: source, to: voice, background: background)
+        }
+        await #expect(throws: CancellationError.self) { try await duringFinish.value }
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Self.names(in: directory) == ["source.wav", "voice.wav"])
+
+        // Cancellation after `finish()` completes and staged files are closed (right before rename)
+        // prevents replacing either destination and discards temporary files.
+        try text.write(to: background)
+        let duringClose = Task {
+            try await SoundIsolator(model: StandInModel()).isolate(
+                contentsOf: source,
+                to: voice,
+                background: background,
+                afterClose: { withUnsafeCurrentTask { $0?.cancel() } }
+            )
+        }
+        await #expect(throws: CancellationError.self) { try await duringClose.value }
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Data(contentsOf: background) == text)
+        #expect(try Self.names(in: directory) == ["background.wav", "source.wav", "voice.wav"])
     }
 
     @Test func successReplacesExistingFiles() async throws {
@@ -382,8 +451,7 @@ import Testing
         await #expect {
             try await SoundIsolator(model: model).isolate(contentsOf: source, to: voice, background: background)
         } throws: { error in
-            guard case SoundIsolationError.backendFailure = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .backendFailure
         }
         #expect(try Self.names(in: directory) == ["background.wav", "source.wav", "voice.wav"])
         #expect(try Self.names(in: voice).isEmpty)
@@ -404,17 +472,366 @@ import Testing
             await #expect {
                 try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: link)
             } throws: {
-                Self.isUnsupportedConfiguration($0)
+                Self.isUnsupportedOutput($0)
             }
             await #expect {
                 try await SoundIsolator(model: StandInModel())
                     .isolate(contentsOf: source, to: directory.appending(path: "voice.wav"), background: link)
             } throws: {
-                Self.isUnsupportedConfiguration($0)
+                Self.isUnsupportedOutput($0)
             }
         }
         #expect(try Data(contentsOf: source) == original)
         #expect(try Self.names(in: directory) == ["hard.wav", "source.wav", "symbolic.wav"])
+    }
+
+    /// A symbolic link destination must keep the requested extension, ignoring case,
+    /// so writing through `voice.wav` cannot silently encode AAC into `clip.m4a`.
+    @Test func symbolicLinkDestinationMustMatchExtension() async throws {
+        let (directory, source, text) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let m4aTarget = directory.appending(path: "clip.m4a")
+        try text.write(to: m4aTarget)
+        let mismatchedLink = directory.appending(path: "voice.wav")
+        try FileManager.default.createSymbolicLink(at: mismatchedLink, withDestinationURL: m4aTarget)
+
+        // Rejected as primary destination.
+        await #expect {
+            try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: mismatchedLink)
+        } throws: {
+            Self.isUnsupportedOutput($0)
+        }
+        // Rejected as background destination.
+        await #expect {
+            try await SoundIsolator(model: StandInModel())
+                .isolate(contentsOf: source, to: directory.appending(path: "ok.wav"), background: mismatchedLink)
+        } throws: {
+            Self.isUnsupportedOutput($0)
+        }
+        #expect(try Data(contentsOf: m4aTarget) == text)
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "ok.wav").path))
+
+        // Same extension ignoring case succeeds and replaces the target through the link.
+        let upperTarget = directory.appending(path: "TARGET.WAV")
+        try text.write(to: upperTarget)
+        let matchingLink = directory.appending(path: "same.wav")
+        try FileManager.default.createSymbolicLink(at: matchingLink, withDestinationURL: upperTarget)
+        let bgTarget = directory.appending(path: "BG.CAF")
+        try text.write(to: bgTarget)
+        let bgLink = directory.appending(path: "bg-link.caf")
+        try FileManager.default.createSymbolicLink(at: bgLink, withDestinationURL: bgTarget)
+
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: matchingLink, background: bgLink)
+        let input = try await TestAudio.read(source)
+        #expect(try await TestAudio.read(upperTarget) == input.map { channel in channel.map { $0 * 0.5 } })
+        #expect(try await TestAudio.read(bgTarget)[0].count == input[0].count)
+    }
+
+    /// Unsupported AAC encoder formats are reported as `unsupportedAudioFormat` before staging files,
+    /// distinct from I/O errors such as an unwritable directory (`backendFailure`).
+    @Test func encoderFormatRefusalIsDistinctFromIOFailure() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // 96 kHz mono is valid WAV/CAF but unsupported by AAC encoding.
+        let highRateSource = directory.appending(path: "source96k.wav")
+        try TestAudio.write(
+            [TestAudio.voice(seconds: 0.25, sampleRate: 96_000)],
+            to: highRateSource,
+            sampleRate: 96_000
+        )
+        let voiceM4A = directory.appending(path: "voice.m4a")
+        let backgroundM4A = directory.appending(path: "background.m4a")
+        let voiceWAV = directory.appending(path: "voice.wav")
+
+        let executors = Counter()
+        let isolator = SoundIsolator(model: StandInModel(executors: executors))
+
+        await #expect {
+            try await isolator.isolate(contentsOf: highRateSource, to: voiceM4A)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        // Background AAC format refusal also happens before staging the WAV destination or running the model.
+        await #expect {
+            try await isolator.isolate(contentsOf: highRateSource, to: voiceWAV, background: backgroundM4A)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+
+        // 3-channel audio is unsupported for AAC with these settings.
+        let threeChannelSource = directory.appending(path: "source3ch.caf")
+        let ch = TestAudio.voice(seconds: 0.25)
+        try TestAudio.write([ch, ch, ch], to: threeChannelSource)
+        await #expect {
+            try await isolator.isolate(contentsOf: threeChannelSource, to: voiceM4A)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await executors.value == 0)
+        #expect(try Self.names(in: directory) == ["source3ch.caf", "source96k.wav"])
+
+        // An unwritable directory produces `backendFailure`, not `unsupportedAudioFormat`.
+        let validSource = directory.appending(path: "source48k.wav")
+        try TestAudio.write([ch], to: validSource)
+        let readOnly = directory.appending(path: "readonly", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: readOnly, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnly.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnly.path) }
+
+        for name in ["out.wav", "out.m4a"] {
+            await #expect {
+                try await isolator.isolate(contentsOf: validSource, to: readOnly.appending(path: name))
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .backendFailure
+            }
+        }
+
+        // Pairing an unwritable WAV destination with an unsupported 96 kHz AAC background proves
+        // format validation runs before staging the first file (staging WAV would throw `backendFailure`).
+        await #expect {
+            try await isolator.isolate(
+                contentsOf: highRateSource,
+                to: readOnly.appending(path: "out.wav"),
+                background: backgroundM4A
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+    }
+
+    /// WAV rejects fractional sample rates (which its whole-hertz header would truncate) while CAF preserves them,
+    /// and format-error classification checks error domains without trapping on out-of-range codes.
+    @Test func fractionalSampleRateAndErrorDomainClassification() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fractionalRate = 44_100.5
+        let source = directory.appending(path: "source.caf")
+        let samples = Array(TestAudio.voice(seconds: 0.1, sampleRate: fractionalRate))
+        try TestAudio.write([samples], to: source, sampleRate: fractionalRate)
+
+        let isolator = SoundIsolator(model: StandInModel(gain: 1))
+        let wavOut = directory.appending(path: "out.wav")
+        await #expect {
+            try await isolator.isolate(contentsOf: source, to: wavOut)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(!FileManager.default.fileExists(atPath: wavOut.path))
+
+        let cafOut = directory.appending(path: "out.caf")
+        try await isolator.isolate(contentsOf: source, to: cafOut)
+        let header = try AVAudioFile(forReading: cafOut).fileFormat
+        #expect(header.sampleRate == fractionalRate)
+
+        // Format-error classification matches known audio domains and ignores unrelated domains or huge codes.
+        #expect(
+            AudioFile.isFormatError(
+                NSError(domain: "com.apple.coreaudio.avfaudio", code: Int(kExtAudioFileError_MaxPacketSizeUnknown))
+            )
+        )
+        #expect(
+            AudioFile.isFormatError(
+                NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioFormatUnsupportedDataFormatError))
+            )
+        )
+        #expect(
+            !AudioFile.isFormatError(
+                NSError(domain: NSCocoaErrorDomain, code: Int(kExtAudioFileError_MaxPacketSizeUnknown))
+            )
+        )
+        #expect(!AudioFile.isFormatError(NSError(domain: "com.apple.coreaudio.avfaudio", code: Int.max)))
+        #expect(!AudioFile.isFormatError(NSError(domain: "com.apple.coreaudio.avfaudio", code: -54)))
+    }
+
+    /// Both 0-frame and 1-frame files with an unsupported rate are rejected before staging or executor creation,
+    /// preserving existing destinations for file isolation and failing for empty file streams too.
+    @Test(arguments: [0, 1])
+    func unsupportedRateFileIsRejectedBeforeStaging(frameCount: Int) async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source44k.wav")
+        let samples = Array(TestAudio.voice(seconds: 0.1, sampleRate: 44_100).prefix(frameCount))
+        try TestAudio.write([samples], to: source, sampleRate: 44_100)
+
+        let voice = directory.appending(path: "voice.wav")
+        let background = directory.appending(path: "background.wav")
+        let keptVoice = Data("Existing voice.".utf8)
+        let keptBackground = Data("Existing background.".utf8)
+        try keptVoice.write(to: voice)
+        try keptBackground.write(to: background)
+
+        let executors = Counter()
+        let fixed48NoResample = SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .fixed(48_000),
+            nativeChannels: .exact(1),
+            resamplesOtherSampleRates: false,
+            supportsChannelPolicy: true
+        )
+        let isolator = SoundIsolator(
+            model: StandInModel(
+                sampleRate: 48_000,
+                channelCount: 1,
+                customCapabilities: fixed48NoResample,
+                executors: executors
+            )
+        )
+
+        await #expect {
+            try await isolator.isolate(contentsOf: source, to: voice, background: background)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await executors.value == 0)
+        #expect(try Data(contentsOf: voice) == keptVoice)
+        #expect(try Data(contentsOf: background) == keptBackground)
+        #expect(try Self.names(in: directory) == ["background.wav", "source44k.wav", "voice.wav"])
+
+        // Using an unwritable destination directory distinguishes pre-staging validation (`.unsupportedAudioFormat`)
+        // from a staging failure (`.backendFailure`) even for 0-frame files.
+        let unwritableDirectory = directory.appending(path: "read-only", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: unwritableDirectory, withIntermediateDirectories: true)
+        #expect(chmod(unwritableDirectory.path, 0o500) == 0)
+        defer { _ = chmod(unwritableDirectory.path, 0o700) }
+        await #expect {
+            try await isolator.isolate(
+                contentsOf: source,
+                to: unwritableDirectory.appending(path: "voice.wav")
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+
+        // File streaming also rejects an empty or 1-frame file whose header violates model capabilities.
+        await #expect {
+            for try await _ in isolator.streamIsolation(contentsOf: source) {}
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await executors.value == 0)
+    }
+
+    /// A file stream captures model capabilities when iteration starts (not when the sequence is created),
+    /// so empty and nonempty files see the same capabilities if the model changes in between.
+    @Test(arguments: [0, 1])
+    func fileStreamUsesIterationTimeCapabilitiesConsistently(frameCount: Int) async throws {
+        final class DynamicCapabilitiesModel: SoundIsolationModel {
+            let capabilitiesBox: Mutex<SoundIsolationCapabilities>
+            var availability: Availability<Never> { .available }
+            var capabilities: SoundIsolationCapabilities { capabilitiesBox.withLock { $0 } }
+
+            init(_ initial: SoundIsolationCapabilities) {
+                capabilitiesBox = Mutex(initial)
+            }
+
+            func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
+                try request.validate(for: capabilities)
+                return StandInExecutor(
+                    sampleRate: request.sampleRate,
+                    channelCount: request.channelCount,
+                    latency: 0,
+                    gain: 1,
+                    blockSize: 1,
+                    extraFrames: 0,
+                    afterProcess: nil,
+                    afterFinish: nil
+                )
+            }
+        }
+
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source44k.wav")
+        let samples = Array(TestAudio.voice(seconds: 0.1, sampleRate: 44_100).prefix(frameCount))
+        try TestAudio.write([samples], to: source, sampleRate: 44_100)
+
+        let model = DynamicCapabilitiesModel(
+            SoundIsolationCapabilities(
+                sounds: [.voice],
+                nativeSampleRates: .set([44_100, 48_000]),
+                nativeChannels: .exact(1),
+                resamplesOtherSampleRates: false,
+                supportsChannelPolicy: true
+            )
+        )
+        let stream = SoundIsolator(model: model).streamIsolation(contentsOf: source)
+
+        // Drop 44.1 kHz support after creating the sequence and before iterating.
+        model.capabilitiesBox.withLock {
+            $0 = SoundIsolationCapabilities(
+                sounds: [.voice],
+                nativeSampleRates: .fixed(48_000),
+                nativeChannels: .exact(1),
+                resamplesOtherSampleRates: false,
+                supportsChannelPolicy: true
+            )
+        }
+
+        await #expect {
+            for try await _ in stream {}
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+    }
+
+    /// A background difference that overflows Float32 fails file isolation with `.invalidResult`
+    /// and preserves both existing destination files without leaving staged temporary files behind.
+    @Test func backgroundDifferenceOverflowPreservesExistingFiles() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.caf")
+        try TestAudio.write([[Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude]], to: source)
+
+        let voice = directory.appending(path: "voice.caf")
+        let background = directory.appending(path: "background.caf")
+        let keptVoice = Data("Existing voice.".utf8)
+        let keptBackground = Data("Existing background.".utf8)
+        try keptVoice.write(to: voice)
+        try keptBackground.write(to: background)
+
+        let isolator = SoundIsolator(model: StandInModel(gain: -1))
+        await #expect {
+            try await isolator.isolate(contentsOf: source, to: voice, background: background)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidResult
+        }
+        #expect(try Data(contentsOf: voice) == keptVoice)
+        #expect(try Data(contentsOf: background) == keptBackground)
+        #expect(try Self.names(in: directory) == ["background.caf", "source.caf", "voice.caf"])
+    }
+
+    /// Production file isolation reuses one open `AudioFileReader` after header validation, so replacing
+    /// the source path between header validation and block reading still isolates the originally validated audio.
+    @Test func sharedReaderReadsOriginalOpenFileAfterPathReplacement() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let voice = directory.appending(path: "voice.wav")
+        let original = TestAudio.voice(seconds: 0.2, sampleRate: 48_000, seed: 1)
+        let replacement = TestAudio.voice(seconds: 0.2, sampleRate: 44_100, seed: 2)
+        try TestAudio.write([original], to: source, sampleRate: 48_000)
+
+        let replacementFile = directory.appending(path: "replacement.wav")
+        try TestAudio.write([replacement], to: replacementFile, sampleRate: 44_100)
+
+        let replacementError = Mutex<(any Error)?>(nil)
+        let didReplace = Mutex(false)
+        let isolator = SoundIsolator(model: StandInModel(gain: 1))
+        try await isolator.isolate(contentsOf: source, to: voice) {
+            // Atomically replace `source` on disk after header validation and before block reading.
+            do {
+                _ = try FileManager.default.replaceItemAt(source, withItemAt: replacementFile)
+                didReplace.withLock { $0 = true }
+            } catch {
+                replacementError.withLock { $0 = error }
+            }
+        }
+        #expect(replacementError.withLock { $0 } == nil)
+        #expect(didReplace.withLock { $0 })
+        #expect(try await TestAudio.read(source) == [replacement])
+        #expect(try await TestAudio.read(voice) == [original])
     }
 
     /// Two new names that the volume treats as one name are one destination,
@@ -438,7 +855,7 @@ import Testing
                     try await SoundIsolator(model: StandInModel())
                         .isolate(contentsOf: source, to: voice, background: background)
                 } throws: {
-                    Self.isUnsupportedConfiguration($0)
+                    Self.isUnsupportedOutput($0)
                 }
                 #expect(try Self.names(in: directory) == ["source.wav"])
             } else {
@@ -463,8 +880,7 @@ import Testing
         await #expect {
             _ = try await failed.next()
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         try FileManager.default.copyItem(at: source, to: missing)
         #expect(try await failed.next() == nil)
@@ -552,5 +968,81 @@ import Testing
         var fresh = AudioFileBuffers(url: source, blockSize: 40_000).makeAsyncIterator()
         let start = try await fresh.next()
         #expect(start != nil)
+    }
+
+    /// Copying the public file stream iterator before reading shares its completion state,
+    /// while a separate `makeAsyncIterator()` call reads the file independently from the start.
+    @Test func copiedPublicFileStreamIteratorStaysFinished() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executors = Counter()
+        let stream = SoundIsolator(model: StandInModel(executors: executors)).streamIsolation(contentsOf: source)
+
+        var first = stream.makeAsyncIterator()
+        var copy = first
+        var frames: AVAudioFrameCount = 0
+        while let piece = try await first.next() {
+            frames += piece.buffer.frameLength
+        }
+        #expect(frames == 96_000)
+        #expect(await executors.value == 1)
+
+        // Advancing the pre-read copy returns `nil` without opening another reader or trapping.
+        #expect(try await copy.next() == nil)
+        #expect(await executors.value == 1)
+
+        // A new iterator from the same sequence runs independently.
+        var independent = stream.makeAsyncIterator()
+        var secondFrames: AVAudioFrameCount = 0
+        while let piece = try await independent.next() {
+            secondFrames += piece.buffer.frameLength
+        }
+        #expect(secondFrames == 96_000)
+        #expect(await executors.value == 2)
+    }
+
+    /// When an engine fails before EOF, keeping the stream iterator alive does not keep the source file open.
+    @Test func failedFileStreamIteratorClosesSourceFile() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        struct EngineFailure: Error {}
+        let openedDuringProcessing = Mutex<Set<Int32>>([])
+        let model = StandInModel(afterProcess: { frames in
+            if frames > 10_000 {
+                let descriptors = Self.openDescriptors(forFile: source)
+                openedDuringProcessing.withLock { $0 = descriptors }
+                throw EngineFailure()
+            }
+        })
+        var iterator = SoundIsolator(model: model).streamIsolation(contentsOf: source).makeAsyncIterator()
+        await #expect {
+            while try await iterator.next() != nil {}
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure else { return false }
+            return error.underlyingError is EngineFailure
+        }
+
+        // Confirm we observed the open descriptor during processing, and that it is closed while `iterator` stays alive.
+        let activeFDs = openedDuringProcessing.withLock { $0 }
+        #expect(!activeFDs.isEmpty)
+        let remaining = Self.openDescriptors(forFile: source)
+        #expect(remaining.isDisjoint(with: activeFDs))
+        #expect(remaining.isEmpty)
+        withExtendedLifetime(iterator) {}
+    }
+
+    private static func openDescriptors(forFile url: URL) -> Set<Int32> {
+        var target = stat()
+        guard stat(url.path, &target) == 0 else { return [] }
+        let limit = min(max(Int(getdtablesize()), 256), 16_384)
+        var matched: Set<Int32> = []
+        for fd in Int32(3) ..< Int32(limit) {
+            var info = stat()
+            if fstat(fd, &info) == 0, info.st_dev == target.st_dev, info.st_ino == target.st_ino {
+                matched.insert(fd)
+            }
+        }
+        return matched
     }
 }

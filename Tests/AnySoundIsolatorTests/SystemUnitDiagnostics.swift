@@ -76,7 +76,7 @@ struct SystemUnitDiagnostics {
             "the tests \(Machine.systemUnitCanDiffer ? "accept" : "do not accept") different samples on this machine"
         )
 
-        for quality in Quality.allCases {
+        for quality in [Quality.high, .standard] {
             // The different outputs of this quality, in the order in which they appeared.
             var outputs: [[Float]] = []
             func name(_ output: [Float]) -> String {
@@ -224,7 +224,7 @@ struct SystemUnitDiagnostics {
     /// Renders the input and the unit's delay with a unit.
     private static func render(_ unit: SoundIsolationUnit, whenMade: SoundIsolationUnit.Census) throws -> Render {
         let whenRendered = SoundIsolationUnit.census
-        let samples = AudioSamples(channels: [input])
+        let samples = try AudioSamples(channels: [input])
         let output = try unit.render(samples, frameCount: input.count + unit.latency).channels[0]
         return Render(output: output, whenMade: whenMade, whenRendered: whenRendered)
     }

@@ -8,15 +8,23 @@ struct Prepare: CancellableCommand {
         discussion: """
             The system model needs no files. \
             The inworld model needs one file of 256 MB, which goes into the Hugging Face cache. \
-            A file that is already in the cache is verified and not downloaded again.
+            A valid file that is already in the cache is verified and not downloaded again. \
+            A cached file that fails verification is removed and downloaded again. \
+            If the command reports a verification failure, run it again: \
+            it removes the file that it rejects, and the next run downloads it. \
+            If another process is writing a cached file that fails verification, \
+            the command fails at once and removes nothing. \
+            If the file is absent and another process is downloading it, the command waits for that process.
             """
     )
 
     @OptionGroup(title: "Model Options") var model: ModelOptions
 
     @concurrent func execute() async throws {
+        try Task.checkCancellation()
         let isolator = model.isolator()
         guard let request = try await isolator.assetInstallationRequest() else {
+            try Task.checkCancellation()
             print(isolator.isAvailable ? "available" : "unavailable")
             return
         }
@@ -37,6 +45,7 @@ struct Prepare: CancellableCommand {
             try await request.downloadAndInstall()
             group.cancelAll()
         }
+        try Task.checkCancellation()
         print(isolator.isAvailable ? "available" : "unavailable")
     }
 }

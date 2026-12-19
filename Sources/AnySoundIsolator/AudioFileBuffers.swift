@@ -1,4 +1,11 @@
 import AVFoundation
+import AudioToolbox
+
+/// The metadata read from an open audio file's header.
+struct AudioFileHeader: @unchecked Sendable {
+    let length: AVAudioFramePosition
+    let format: AVAudioFormat
+}
 
 /// The audio of a file as a sequence of inputs for a stream.
 ///
@@ -6,33 +13,88 @@ import AVFoundation
 /// so a long recording is never in memory all at once.
 /// Each input is deinterleaved Float32 audio at the file's sample rate and channel count.
 /// The sequence reads the types that `AVAudioFile` reads.
-public struct AudioFileBuffers: AsyncSequence, Sendable {
+struct AudioFileBuffers: AsyncSequence, Sendable {
     /// A block of the file's audio.
-    public typealias Element = AudioInput
+    typealias Element = AudioInput
 
     /// An error from reading the file, or `CancellationError`.
-    public typealias Failure = any Error
+    typealias Failure = any Error
 
     /// The location of the file.
-    public let url: URL
+    let url: URL
 
     /// The largest number of frames in one input.
-    public let blockSize: AVAudioFrameCount
+    let blockSize: AVAudioFrameCount
+
+    /// Optional pre-opened reader, used by `isolate(contentsOf:)` so header checks and block reads share one open file.
+    private let sharedReader: AudioFileReader?
+
+    /// Optional validation run on the file's format as soon as the header is opened, even for empty files.
+    private let validateFormat: (@Sendable (Double, Int) throws -> Void)?
+
+    /// Whether iteration validates the opened file header against the capability snapshot captured by ``IsolationStream``.
+    private let validatesHeaderWithCapabilities: Bool
 
     /// Creates a sequence of a file's audio.
     ///
     /// - Parameters:
     ///   - url: The location of an audio file.
     ///   - blockSize: The largest number of frames in one input.
-    public init(url: URL, blockSize: AVAudioFrameCount = 32_768) {
+    ///   - validatesHeaderWithCapabilities: Whether ``IsolationStream`` injects its per-iteration capability snapshot
+    ///     for file-header validation.
+    ///   - validateFormat: Optional format validation run on the open file's header before reading blocks.
+    init(
+        url: URL,
+        blockSize: AVAudioFrameCount = 32_768,
+        validatesHeaderWithCapabilities: Bool = false,
+        validateFormat: (@Sendable (Double, Int) throws -> Void)? = nil
+    ) {
         precondition(blockSize > 0, "The block size must be positive.")
         self.url = url
         self.blockSize = blockSize
+        self.sharedReader = nil
+        self.validatesHeaderWithCapabilities = validatesHeaderWithCapabilities
+        self.validateFormat = validateFormat
+    }
+
+    /// Creates a sequence backed by an already-open reader.
+    init(reader: AudioFileReader, url: URL, blockSize: AVAudioFrameCount = 32_768) {
+        precondition(blockSize > 0, "The block size must be positive.")
+        self.url = url
+        self.blockSize = blockSize
+        self.sharedReader = reader
+        self.validatesHeaderWithCapabilities = false
+        self.validateFormat = nil
     }
 
     /// Creates an iterator that opens the file and reads it from its start.
-    public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(url: url, blockSize: blockSize)
+    func makeAsyncIterator() -> AsyncIterator {
+        if let sharedReader {
+            return AsyncIterator(url: url, blockSize: blockSize, reader: sharedReader)
+        }
+        return AsyncIterator(url: url, blockSize: blockSize, validateFormat: validateFormat)
+    }
+
+    /// Creates an iterator that validates the opened file header against one per-iteration capability snapshot.
+    func makeAsyncIterator(
+        sound: SoundIsolator.Sound,
+        capabilities: SoundIsolationCapabilities
+    ) -> AsyncIterator {
+        if let sharedReader {
+            return AsyncIterator(url: url, blockSize: blockSize, reader: sharedReader)
+        }
+        guard validatesHeaderWithCapabilities else {
+            return AsyncIterator(url: url, blockSize: blockSize, validateFormat: validateFormat)
+        }
+        let customValidate = validateFormat
+        return AsyncIterator(url: url, blockSize: blockSize) { sampleRate, channelCount in
+            try SoundIsolationRequest(
+                sound: sound,
+                sampleRate: sampleRate,
+                channelCount: channelCount
+            ).validate(for: capabilities)
+            try customValidate?(sampleRate, channelCount)
+        }
     }
 
     /// Reads the file one block at a time.
@@ -43,7 +105,7 @@ public struct AudioFileBuffers: AsyncSequence, Sendable {
     /// Each call to ``next(isolation:)`` reads one block, and the iterator reads no block before a call.
     /// After the end of the file or an error, the iterator closes the file,
     /// and each later call to ``next(isolation:)`` returns `nil`.
-    public struct AsyncIterator: AsyncIteratorProtocol {
+    struct AsyncIterator: AsyncIteratorProtocol {
         let url: URL
         let blockSize: AVAudioFrameCount
         private let reader: AudioFileReader
@@ -52,20 +114,32 @@ public struct AudioFileBuffers: AsyncSequence, Sendable {
         init(
             url: URL,
             blockSize: AVAudioFrameCount,
-            queue: DispatchSerialQueue = DispatchSerialQueue(label: "AnySoundIsolator.AudioFileBuffers")
+            queue: DispatchSerialQueue = DispatchSerialQueue(label: "AnySoundIsolator.AudioFileBuffers"),
+            validateFormat: (@Sendable (Double, Int) throws -> Void)? = nil
         ) {
             self.url = url
             self.blockSize = blockSize
-            self.reader = AudioFileReader(url: url, blockSize: blockSize, queue: queue)
+            self.reader = AudioFileReader(
+                url: url,
+                blockSize: blockSize,
+                queue: queue,
+                validateFormat: validateFormat
+            )
+        }
+
+        init(url: URL, blockSize: AVAudioFrameCount, reader: AudioFileReader) {
+            self.url = url
+            self.blockSize = blockSize
+            self.reader = reader
         }
 
         /// Reads the next block of the file.
         ///
         /// - Parameter actor: The actor that the caller runs on.
         /// - Returns: The next block, or `nil` at the end of the file and after an error.
-        /// - Throws: ``SoundIsolationError/invalidAudio(_:)`` when the file cannot be read
-        ///   or ends before the number of frames that it states, or `CancellationError`.
-        public mutating func next(
+        /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/invalidAudio``
+        ///   when the file cannot be read or ends before the number of frames that it states, or `CancellationError`.
+        mutating func next(
             isolation actor: isolated (any Actor)? = #isolation
         ) async throws -> AudioInput? {
             // The reader has the end state too, which the copies of an iterator share.
@@ -101,15 +175,44 @@ actor AudioFileReader {
     private let url: URL
     private let blockSize: AVAudioFrameCount
     private let queue: DispatchSerialQueue
+    private let validateFormat: (@Sendable (Double, Int) throws -> Void)?
     private var file: AVAudioFile?
+    private var hasValidatedHeader = false
     private var isFinished = false
 
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    init(url: URL, blockSize: AVAudioFrameCount, queue: DispatchSerialQueue) {
+    init(
+        url: URL,
+        blockSize: AVAudioFrameCount,
+        queue: DispatchSerialQueue = DispatchSerialQueue(label: "AnySoundIsolator.AudioFileBuffers"),
+        validateFormat: (@Sendable (Double, Int) throws -> Void)? = nil
+    ) {
         self.url = url
         self.blockSize = blockSize
         self.queue = queue
+        self.validateFormat = validateFormat
+    }
+
+    deinit {
+        file?.close()
+    }
+
+    /// Opens the file if not yet open and returns its header metadata.
+    func openHeader() throws -> AudioFileHeader {
+        try Task.checkCancellation()
+        do {
+            let file = try openIfNeeded()
+            return AudioFileHeader(length: file.length, format: file.processingFormat)
+        } catch {
+            finish()
+            throw error
+        }
+    }
+
+    /// Explicitly closes the open file and marks the reader finished.
+    func close() {
+        finish()
     }
 
     /// Reads the next block, or returns `nil` at the end of the file.
@@ -128,10 +231,20 @@ actor AudioFileReader {
         }
     }
 
+    private func openIfNeeded() throws -> AVAudioFile {
+        if let file { return file }
+        let opened = try AudioFile.open(url)
+        self.file = opened
+        if !hasValidatedHeader {
+            hasValidatedHeader = true
+            try validateFormat?(opened.processingFormat.sampleRate, Int(opened.processingFormat.channelCount))
+        }
+        return opened
+    }
+
     private func readBlock() throws -> AudioInput? {
         try Task.checkCancellation()
-        let file = try self.file ?? AudioFile.open(url)
-        self.file = file
+        let file = try openIfNeeded()
         // One read can return fewer frames than the block size before the end of the file,
         // so the end is the file's length, not a short read.
         guard file.framePosition < file.length else { return nil }
@@ -177,23 +290,31 @@ enum AudioFile {
     }
 
     /// The path extensions of the file types that the isolator writes.
-    static let writableExtensions: Set<String> = ["wav", "caf", "m4a"]
+    static var writableExtensions: Set<String> { SoundIsolator.writableFileExtensions }
 
     /// Checks a destination before any file is opened,
     /// and returns the location that the output replaces.
     ///
     /// The location has its symbolic links resolved,
     /// so output through a link replaces the file that the link names and keeps the link.
+    /// The link and its resolved target must have the same extension, ignoring case,
+    /// so the requested output format is preserved.
     static func destination(_ url: URL) throws -> URL {
-        guard url.isFileURL, writableExtensions.contains(url.pathExtension.lowercased()) else {
-            throw SoundIsolationError.unsupportedConfiguration(
+        let requestedExtension = url.pathExtension.lowercased()
+        guard url.isFileURL, writableExtensions.contains(requestedExtension) else {
+            throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
         let location = url.resolvingSymlinksInPath().standardizedFileURL
+        guard location.pathExtension.lowercased() == requestedExtension else {
+            throw SoundIsolationError.unsupportedOutput(
+                "\(url.lastPathComponent) is a link to \(location.lastPathComponent), which has another extension."
+            )
+        }
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: location.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) is a directory."
             )
         }
@@ -243,6 +364,100 @@ enum AudioFile {
         return Identity(device: status.st_dev, inode: status.st_ino)
     }
 
+    /// Checks known encoder format restrictions for `destination` before staging any file.
+    static func validateOutputFormat(_ format: AVAudioFormat, for destination: URL) throws {
+        try PCM.validateFormat(sampleRate: format.sampleRate, channelCount: Int(format.channelCount))
+        switch destination.pathExtension.lowercased() {
+        case "wav":
+            guard format.sampleRate == format.sampleRate.rounded(),
+                UInt32(exactly: format.sampleRate) != nil
+            else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "WAV output requires a whole-hertz sample rate; got \(format.sampleRate) Hz. "
+                        + "Use CAF to preserve fractional sample rates."
+                )
+            }
+        case "caf":
+            return
+        case "m4a":
+            guard supportsAACEncode(format: format) else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "M4A (AAC) output does not support \(format.channelCount) channels at \(format.sampleRate) Hz."
+                )
+            }
+        default:
+            throw SoundIsolationError.unsupportedOutput(
+                "\(destination.lastPathComponent) must have the extension wav, caf, or m4a."
+            )
+        }
+    }
+
+    /// Checks whether CoreAudio's AAC encoder accepts `format` without changing its sample rate or channel count.
+    private static func supportsAACEncode(format: AVAudioFormat) -> Bool {
+        if let ranges = availableAACEncodeSampleRates() {
+            let matchesRate = ranges.contains { range in
+                format.sampleRate >= range.mMinimum && format.sampleRate <= range.mMaximum
+            }
+            guard matchesRate else { return false }
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: format.sampleRate,
+            AVNumberOfChannelsKey: Int(format.channelCount),
+        ]
+        guard let outputFormat = AVAudioFormat(settings: settings) else { return false }
+        return AVAudioConverter(from: format, to: outputFormat) != nil
+    }
+
+    /// The sample-rate ranges that CoreAudio's AAC encoder supports, or `nil` if the query fails.
+    private static func availableAACEncodeSampleRates() -> [AudioValueRange]? {
+        var formatID = kAudioFormatMPEG4AAC
+        let specifierSize = UInt32(MemoryLayout<AudioFormatID>.size)
+        var propertySize: UInt32 = 0
+        guard
+            AudioFormatGetPropertyInfo(
+                kAudioFormatProperty_AvailableEncodeSampleRates,
+                specifierSize,
+                &formatID,
+                &propertySize
+            ) == noErr,
+            propertySize > 0
+        else { return nil }
+        let count = Int(propertySize) / MemoryLayout<AudioValueRange>.stride
+        guard count > 0 else { return nil }
+        var ranges = [AudioValueRange](repeating: AudioValueRange(), count: count)
+        let status = AudioFormatGetProperty(
+            kAudioFormatProperty_AvailableEncodeSampleRates,
+            specifierSize,
+            &formatID,
+            &propertySize,
+            &ranges
+        )
+        return status == noErr ? ranges : nil
+    }
+
+    /// The error domains whose numeric codes are CoreAudio / AudioToolbox `OSStatus` values.
+    private static let audioStatusDomains: Set<String> = [
+        NSOSStatusErrorDomain,
+        AVFoundationErrorDomain,
+        "com.apple.coreaudio.avfaudio",
+    ]
+
+    /// Whether an error from `AVAudioFile` or AudioToolbox represents an unsupported audio format
+    /// rather than an I/O or permission failure.
+    static func isFormatError(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        guard audioStatusDomains.contains(nsError.domain),
+            let code = OSStatus(exactly: nsError.code)
+        else { return false }
+        return code == kAudioFormatUnsupportedDataFormatError
+            || code == kAudioFileUnsupportedDataFormatError
+            || code == kAudioConverterErr_FormatNotSupported
+            || code == kAudioUnitErr_FormatNotSupported
+            || code == kExtAudioFileError_InvalidDataFormat
+            || code == kExtAudioFileError_MaxPacketSizeUnknown
+    }
+
     /// Creates a file whose type comes from the path extension of its location.
     ///
     /// WAV and CAF files hold Float32 samples, so they hold the isolator's output exactly.
@@ -262,7 +477,7 @@ enum AudioFile {
         case "m4a":
             settings[AVFormatIDKey] = kAudioFormatMPEG4AAC
         default:
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
@@ -274,6 +489,11 @@ enum AudioFile {
                 interleaved: false
             )
         } catch {
+            if isFormatError(error) {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "\(url.lastPathComponent) does not support \(format.channelCount) channels at \(format.sampleRate) Hz."
+                )
+            }
             throw SoundIsolationError.backendFailure(underlying: error)
         }
     }
@@ -312,6 +532,11 @@ struct StagedAudioFile {
         do {
             try file.write(from: buffer)
         } catch {
+            if AudioFile.isFormatError(error) {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "\(destination.lastPathComponent) does not support the audio format."
+                )
+            }
             throw SoundIsolationError.backendFailure(underlying: error)
         }
     }

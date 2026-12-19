@@ -33,52 +33,75 @@ actor IsolationPipeline {
     private let model: any SoundIsolationModel
     private let sound: SoundIsolator.Sound
     private let options: IsolationOptions
+    private let capabilitiesSnapshot: SoundIsolationCapabilities?
     private var sampleRate: Double = 0
     private var lanes: [Lane] = []
     /// Input frames that have no output yet.
-    private var pendingSource = AudioSamples(channelCount: 0)
+    private var pendingSource = AudioSamples(uncheckedChannelCount: 0)
     private var received = 0
     private var delivered = 0
     private var isFinished = false
 
-    init(model: any SoundIsolationModel, sound: SoundIsolator.Sound, options: IsolationOptions) {
+    init(
+        model: any SoundIsolationModel,
+        sound: SoundIsolator.Sound,
+        options: IsolationOptions,
+        capabilities: SoundIsolationCapabilities? = nil
+    ) {
         self.model = model
         self.sound = sound
         self.options = options
+        self.capabilitiesSnapshot = capabilities
     }
 
     /// Takes the next frames of the input and returns the output that is ready.
     func process(_ input: AudioSamples, sampleRate: Double) async throws -> [IsolatedSamples] {
-        precondition(!isFinished, "The stream already finished.")
-        if lanes.isEmpty {
-            try await configure(sampleRate: sampleRate, channelCount: input.channelCount)
+        guard !isFinished else {
+            throw SoundIsolationError.invalidState("The stream already finished.")
         }
-        guard sampleRate == self.sampleRate, input.channelCount == pendingSource.channelCount else {
-            throw SoundIsolationError.invalidAudio("The format of the input changed during the stream.")
-        }
-        guard input.frameCount > 0 else { return [] }
-        pendingSource.append(input)
-        received += input.frameCount
-        for index in lanes.indices {
-            var samples = AudioSamples(channels: Array(input.channels[lanes[index].channels]))
-            if lanes[index].downmixes {
-                samples = samples.downmixed()
+        do {
+            if lanes.isEmpty {
+                try await configure(sampleRate: sampleRate, channelCount: input.channelCount)
             }
-            if let resampler = lanes[index].intoExecutor {
-                samples = try resampler.convert(samples)
+            guard sampleRate == self.sampleRate, input.channelCount == pendingSource.channelCount else {
+                throw SoundIsolationError.invalidAudio("The format of the input changed during the stream.")
             }
-            try await run(samples, lane: index)
+            guard input.frameCount > 0 else { return [] }
+            pendingSource.append(input)
+            received += input.frameCount
+            for index in lanes.indices {
+                try Task.checkCancellation()
+                var samples = AudioSamples(equalChannels: Array(input.channels[lanes[index].channels]))
+                if lanes[index].downmixes {
+                    samples = samples.downmixed()
+                }
+                if let resampler = lanes[index].intoExecutor {
+                    samples = try resampler.convert(samples)
+                    guard samples.allSamplesFinite else {
+                        throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+                    }
+                }
+                try await run(samples, lane: index)
+            }
+            return deliver()
+        } catch {
+            release()
+            throw error
         }
-        return deliver()
     }
 
     /// Ends the input and returns the rest of the output.
     func finish() async throws -> [IsolatedSamples] {
         guard !isFinished else { return [] }
-        isFinished = true
+        defer { release() }
         for index in lanes.indices {
+            try Task.checkCancellation()
             if let resampler = lanes[index].intoExecutor {
-                try await run(try resampler.finish(), lane: index)
+                let flushed = try resampler.finish()
+                guard flushed.allSamplesFinite else {
+                    throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+                }
+                try await run(flushed, lane: index)
             }
             let executor = lanes[index].executor
             let tail: AudioSamples
@@ -89,7 +112,11 @@ actor IsolationPipeline {
             }
             try accept(tail, lane: index)
             if let resampler = lanes[index].fromExecutor {
-                lanes[index].ready.append(try resampler.finish())
+                let flushedOutput = try resampler.finish()
+                guard flushedOutput.allSamplesFinite else {
+                    throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+                }
+                lanes[index].ready.append(flushedOutput)
             }
             // The contract fixes the length; an engine's own rounding does not change it.
             lanes[index].ready.resize(to: received - delivered)
@@ -97,69 +124,147 @@ actor IsolationPipeline {
         return deliver()
     }
 
+    private func release() {
+        isFinished = true
+        lanes = []
+        pendingSource = AudioSamples(uncheckedChannelCount: 0)
+    }
+
     private func configure(sampleRate: Double, channelCount: Int) async throws {
-        // Check the format before a model or a conversion reads it.
-        _ = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
-        guard model.supportedSounds.contains(sound) else {
-            throw SoundIsolationError.unsupportedConfiguration(
-                "The model cannot isolate the sound \"\(sound.rawValue)\"."
-            )
-        }
+        let capabilities = capabilitiesSnapshot ?? model.capabilities
         let request = SoundIsolationRequest(sound: sound, sampleRate: sampleRate, channelCount: channelCount)
-        var executors: [any SoundIsolationExecutor]
+        try request.validate(for: capabilities)
+        _ = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
+
+        // Create and validate the first executor before creating remaining per-channel executors.
+        try Task.checkCancellation()
+        let first: any SoundIsolationExecutor
         do {
-            executors = [try await model.makeExecutor(for: request)]
-            // An executor for one channel processes the average of the channels,
-            // or one channel of the input, with an executor for each of the others.
-            if executors[0].channelCount == 1, options.channelPolicy == .perChannel {
-                for _ in 1 ..< channelCount {
-                    executors.append(try await model.makeExecutor(for: request))
-                }
-            }
+            first = try await model.makeExecutor(for: request)
         } catch {
             throw isolationError(error)
         }
-        var lanes: [Lane] = []
-        for (index, executor) in executors.enumerated() {
-            let channels = executors.count == 1 ? 0 ..< channelCount : index ..< index + 1
-            let downmixes = executor.channelCount == 1 && channels.count > 1
-            guard executor.channelCount == channels.count || downmixes else {
-                throw SoundIsolationError.invalidResult(
-                    "The executor takes \(executor.channelCount) channels, and the input has \(channelCount)."
+
+        let usesPerChannel =
+            first.channelCount == 1
+            && channelCount > 1
+            && capabilities.supportsChannelPolicy
+            && options.channelPolicy == .perChannel
+        let firstChannels = usesPerChannel ? 0 ..< 1 : 0 ..< channelCount
+        var lanes = [
+            try makeLane(
+                for: first,
+                channels: firstChannels,
+                inputSampleRate: sampleRate,
+                inputChannelCount: channelCount,
+                capabilities: capabilities
+            )
+        ]
+
+        if usesPerChannel {
+            for index in 1 ..< channelCount {
+                try Task.checkCancellation()
+                let executor: any SoundIsolationExecutor
+                do {
+                    executor = try await model.makeExecutor(for: request)
+                } catch {
+                    throw isolationError(error)
+                }
+                guard executor.channelCount == 1 else {
+                    throw SoundIsolationError.invalidResult(
+                        "The executor takes \(executor.channelCount) channels; per-channel isolation requires 1."
+                    )
+                }
+                lanes.append(
+                    try makeLane(
+                        for: executor,
+                        channels: index ..< index + 1,
+                        inputSampleRate: sampleRate,
+                        inputChannelCount: channelCount,
+                        capabilities: capabilities
+                    )
                 )
             }
-            guard executor.sampleRate.isFinite, executor.sampleRate > 0, executor.latency >= 0 else {
-                throw SoundIsolationError.invalidResult(
-                    "The executor reports a sample rate of \(executor.sampleRate) Hz "
-                        + "and a latency of \(executor.latency) frames."
-                )
-            }
-            let resamples = executor.sampleRate != sampleRate
-            lanes.append(
-                Lane(
-                    executor: executor,
-                    channels: channels,
-                    downmixes: downmixes,
-                    intoExecutor: resamples
-                        ? try StreamResampler(
-                            from: sampleRate,
-                            to: executor.sampleRate,
-                            channelCount: executor.channelCount
-                        ) : nil,
-                    fromExecutor: resamples
-                        ? try StreamResampler(
-                            from: executor.sampleRate,
-                            to: sampleRate,
-                            channelCount: executor.channelCount
-                        ) : nil,
-                    latencyRemaining: executor.latency,
-                    ready: AudioSamples(channelCount: executor.channelCount)
-                )
+        }
+
+        self.sampleRate = sampleRate
+        self.pendingSource = AudioSamples(uncheckedChannelCount: channelCount)
+        self.lanes = lanes
+    }
+
+    private func makeLane(
+        for executor: any SoundIsolationExecutor,
+        channels: Range<Int>,
+        inputSampleRate: Double,
+        inputChannelCount: Int,
+        capabilities: SoundIsolationCapabilities
+    ) throws -> Lane {
+        guard executor.sampleRate.isFinite, executor.sampleRate > 0,
+            executor.sampleRate <= PCM.maximumSampleRate,
+            (1 ... PCM.maximumChannelCount).contains(executor.channelCount),
+            executor.latency >= 0
+        else {
+            throw SoundIsolationError.invalidResult(
+                "The executor reports \(executor.channelCount) channels at \(executor.sampleRate) Hz "
+                    + "and a latency of \(executor.latency) frames."
             )
         }
-        self.sampleRate = sampleRate
-        self.pendingSource = AudioSamples(channelCount: channelCount)
-        self.lanes = lanes
+        if capabilities.nativeSampleRates.supportsNatively(executor.sampleRate) == false {
+            throw SoundIsolationError.invalidResult(
+                "The executor runs at \(executor.sampleRate) Hz, which contradicts the model's declared native sample rates."
+            )
+        }
+        if capabilities.nativeChannels.supportsNatively(executor.channelCount) == false {
+            throw SoundIsolationError.invalidResult(
+                "The executor takes \(executor.channelCount) channels, which contradicts the model's declared native channels."
+            )
+        }
+        let downmixes = executor.channelCount == 1 && channels.count > 1
+        if downmixes {
+            guard capabilities.supportsChannelPolicy else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "The model does not support \(inputChannelCount)-channel input."
+                )
+            }
+        } else if executor.channelCount != channels.count {
+            // If native channel support was unknown ahead of time, report an unsupported format;
+            // if the model declared native support for this channel count, the executor broke its contract.
+            if capabilities.nativeChannels.supportsNatively(inputChannelCount) == nil {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "The executor takes \(executor.channelCount) channels, and the input has \(inputChannelCount)."
+                )
+            }
+            throw SoundIsolationError.invalidResult(
+                "The executor takes \(executor.channelCount) channels, and the input has \(inputChannelCount)."
+            )
+        }
+
+        let resamples = executor.sampleRate != inputSampleRate
+        if resamples && !capabilities.resamplesOtherSampleRates {
+            throw SoundIsolationError.unsupportedAudioFormat(
+                "The model runs at \(executor.sampleRate) Hz and does not resample \(inputSampleRate) Hz input."
+            )
+        }
+
+        return Lane(
+            executor: executor,
+            channels: channels,
+            downmixes: downmixes,
+            intoExecutor: resamples
+                ? try StreamResampler(
+                    from: inputSampleRate,
+                    to: executor.sampleRate,
+                    channelCount: executor.channelCount
+                ) : nil,
+            fromExecutor: resamples
+                ? try StreamResampler(
+                    from: executor.sampleRate,
+                    to: inputSampleRate,
+                    channelCount: executor.channelCount
+                ) : nil,
+            latencyRemaining: executor.latency,
+            ready: AudioSamples(uncheckedChannelCount: executor.channelCount)
+        )
     }
 
     /// Gives audio at the executor's rate to a lane's executor and keeps its output.
@@ -190,6 +295,9 @@ actor IsolationPipeline {
                 "The executor returned channels with \(output.channels.map(\.count)) samples, which are not equal."
             )
         }
+        guard output.allSamplesFinite else {
+            throw SoundIsolationError.invalidResult("The executor returned NaN or infinite samples.")
+        }
         var output = output
         let dropped = min(lanes[index].latencyRemaining, output.frameCount)
         if dropped > 0 {
@@ -198,6 +306,9 @@ actor IsolationPipeline {
         }
         if let resampler = lanes[index].fromExecutor {
             output = try resampler.convert(output)
+            guard output.allSamplesFinite else {
+                throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+            }
         }
         lanes[index].ready.append(output)
     }
@@ -216,7 +327,7 @@ actor IsolationPipeline {
                 ? Array(repeating: ready[0], count: lanes[index].channels.count) : ready
         }
         let piece = IsolatedSamples(
-            isolated: AudioSamples(channels: isolated),
+            isolated: AudioSamples(equalChannels: isolated),
             source: pendingSource.removeFirst(count),
             position: delivered
         )

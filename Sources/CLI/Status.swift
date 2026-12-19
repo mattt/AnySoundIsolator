@@ -9,9 +9,12 @@ struct Status: CancellableCommand {
     @OptionGroup(title: "Model Options") var model: ModelOptions
 
     @concurrent func execute() async throws {
+        try Task.checkCancellation()
         let isolator = model.isolator()
         // A model without its files is unavailable, and it returns a request for them.
-        if try await isolator.assetInstallationRequest() != nil {
+        let request = try await isolator.assetInstallationRequest()
+        try Task.checkCancellation()
+        if request != nil {
             print("assets not installed")
         } else {
             print(isolator.isAvailable ? "available" : "unavailable")

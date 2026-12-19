@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 
 @testable import AnySoundIsolator
@@ -14,6 +15,7 @@ import Testing
 @Suite(.enabled(if: SystemSoundIsolationModel().isAvailable), .knownStartFailure)
 struct SystemSoundIsolationModelTests {
     typealias Quality = SystemSoundIsolationModel.Quality
+    static let qualities: [Quality] = [.high, .standard]
 
     /// The isolator checks the sound before it asks for an executor.
     /// A direct request for another sound is refused too, and not answered with a voice executor.
@@ -26,12 +28,12 @@ struct SystemSoundIsolationModelTests {
         await #expect {
             _ = try await SystemSoundIsolationModel().makeExecutor(for: request)
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration(let message) = error else { return false }
-            return message.contains("music")
+            guard let error = error as? SoundIsolationError, error.kind == .unsupportedSound else { return false }
+            return error.message.contains("music")
         }
     }
 
-    @Test(arguments: Quality.allCases, [8_000.0, 16_000.0, 44_100.0, 48_000.0, 96_000.0])
+    @Test(arguments: qualities, [8_000.0, 16_000.0, 44_100.0, 48_000.0, 96_000.0])
     func monoOutputIsOnTheInputTimeline(quality: Quality, sampleRate: Double) async throws {
         let input = TestAudio.voice(seconds: 3, sampleRate: sampleRate)
         let isolator = SoundIsolator(model: SystemSoundIsolationModel(quality: quality))
@@ -55,7 +57,7 @@ struct SystemSoundIsolationModelTests {
     /// Here the sound that the unit removed must be at least half as loud as the noise.
     /// On an Apple M4 Max it is 2 to 3 times as loud, because the unit also changes the synthetic voice.
     /// This is not a check of how the output sounds.
-    @Test(arguments: Quality.allCases)
+    @Test(arguments: qualities)
     func voiceWithNoiseIsChanged(quality: Quality) async throws {
         let voice = TestAudio.voice(seconds: 4)
         let noise = TestAudio.noise(count: voice.count, amplitude: 0.05)
@@ -71,7 +73,7 @@ struct SystemSoundIsolationModelTests {
         #expect(TestAudio.level(isolated) > 0.1 * TestAudio.level(input))
     }
 
-    @Test(arguments: Quality.allCases)
+    @Test(arguments: qualities)
     func stereoOutputIsOnTheInputTimeline(quality: Quality) async throws {
         let input = [TestAudio.voice(seconds: 3, seed: 1), TestAudio.voice(seconds: 3, seed: 2)]
         let isolator = SoundIsolator(model: SystemSoundIsolationModel(quality: quality))
@@ -91,7 +93,7 @@ struct SystemSoundIsolationModelTests {
 
     /// With its mix set to the unprocessed input, the unit returns the input itself, late.
     /// After the isolator removes the delay that the unit reports, the output is the input exactly.
-    @Test(arguments: Quality.allCases, [1, 2])
+    @Test(arguments: qualities, [1, 2])
     func reportedDelayIsRemovedExactly(quality: Quality, channelCount: Int) async throws {
         let input = (1 ... channelCount).map { TestAudio.voice(seconds: 1, seed: UInt64($0)) }
         let isolator = SoundIsolator(model: UnprocessedModel(quality: quality))
@@ -114,7 +116,9 @@ struct SystemSoundIsolationModelTests {
                 return kAudioUnitErr_FailedInitialization
             }
         } throws: { error in
-            guard case SoundIsolationError.backendFailure(let underlying) = error else { return false }
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
             let status = underlying as NSError
             return status.domain == NSOSStatusErrorDomain
                 && status.code == Int(kAudioUnitErr_FailedInitialization)
@@ -129,10 +133,49 @@ struct SystemSoundIsolationModelTests {
                 return kAudioUnitErr_FormatNotSupported
             }
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
         }
         #expect(calls == 1)
+
+        calls = 0
+        #expect {
+            try SoundIsolationUnit.start(sampleRate: 48_000, channelCount: 2) {
+                calls += 1
+                return kAudio_MemFullError
+            }
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
+        #expect(calls == 1)
+
+        // Stream-format setup maps explicit format refusals to `unsupportedAudioFormat`
+        // and preserves other OSStatus failures in `backendFailure`.
+        #expect {
+            try SoundIsolationUnit.checkStreamFormat(
+                status: kAudioUnitErr_FormatNotSupported,
+                sampleRate: 48_000,
+                channelCount: 2
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect {
+            try SoundIsolationUnit.checkStreamFormat(
+                status: kAudio_MemFullError,
+                sampleRate: 48_000,
+                channelCount: 2
+            )
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
 
         calls = 0
         try SoundIsolationUnit.start(sampleRate: 48_000, channelCount: 2) {
@@ -140,6 +183,48 @@ struct SystemSoundIsolationModelTests {
             return noErr
         }
         #expect(calls == 1)
+    }
+
+    /// Fault injection confirms that buffer allocation failure does not create or leak a unit,
+    /// and a partially created unit that fails initialization is disposed of cleanly.
+    @Test func partialUnitCreationPreservesCauseAndDisposesUnit() throws {
+        // Buffer allocation fails before creating a unit, preserving `kAudio_MemFullError`.
+        #expect {
+            _ = try SoundIsolationUnit(
+                sampleRate: 48_000,
+                channelCount: 1,
+                soundType: Quality.standard.soundType,
+                wetDryMixPercent: 100,
+                makeOutputBuffer: { _, _ in nil }
+            )
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
+
+        // Initialization fails after creation; this specific unit instance is disposed of cleanly.
+        let disposedCount = Mutex(0)
+        #expect {
+            _ = try SoundIsolationUnit(
+                sampleRate: 48_000,
+                channelCount: 1,
+                soundType: Quality.standard.soundType,
+                wetDryMixPercent: 100,
+                initializeUnit: { _ in kAudio_MemFullError },
+                onDispose: { disposedCount.withLock { $0 += 1 } }
+            )
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
+        SoundIsolationUnit.waitForDisposals()
+        #expect(disposedCount.withLock { $0 } == 1)
     }
 
     /// The executor is public, so a caller can give it audio that the isolator would never give.
@@ -151,14 +236,13 @@ struct SystemSoundIsolationModelTests {
         )
         let voice = TestAudio.voice(seconds: 0.1)
         await #expect {
-            _ = try await executor.process(AudioSamples(channels: [voice, voice]))
+            _ = try await executor.process(try AudioSamples(channels: [voice, voice]))
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
 
-        // `channels` can change after the initializer checked the lengths.
-        var unequal = AudioSamples(channels: [voice])
+        // Internal tests can still construct unequal channels to check the unit's guard.
+        var unequal = try AudioSamples(channels: [voice])
         unequal.channels.append(Array(voice.prefix(10)))
         let stereo = try await model.makeExecutor(
             for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 2)
@@ -166,35 +250,74 @@ struct SystemSoundIsolationModelTests {
         await #expect {
             _ = try await stereo.process(unequal)
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         // A refused input does not reach the unit, so the executor still works.
-        let output = try await stereo.process(AudioSamples(channels: [voice, voice]))
+        let output = try await stereo.process(try AudioSamples(channels: [voice, voice]))
         #expect(output.channelCount == 2)
         #expect(output.frameCount == voice.count)
+
+        // Nonfinite samples are refused directly by the executor as well as by the isolator.
+        for badValue in [Float.nan, .infinity, -.infinity] {
+            var bad = voice
+            bad[5] = badValue
+            await #expect {
+                _ = try await executor.process(try AudioSamples(channels: [bad]))
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .invalidAudio
+            }
+            await #expect {
+                _ = try await SoundIsolator(model: model).isolate(try TestAudio.buffer([bad]))
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .invalidAudio
+            }
+        }
     }
 
-    /// The unit checks for cancellation before each block, so a cancelled call does not reach the unit,
-    /// and the executor still works.
+    /// The unit checks for cancellation before allocating, before each block, and after rendering each block.
     @Test func cancelledCallDoesNotReachTheUnit() async throws {
         let executor = try await SystemSoundIsolationModel(quality: .standard).makeExecutor(
             for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
         )
-        let input = AudioSamples(channels: [TestAudio.voice(seconds: 0.5)])
+        let input = try AudioSamples(channels: [TestAudio.voice(seconds: 0.5)])
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             return try await executor.process(input)
         }
         await #expect(throws: CancellationError.self) { _ = try await task.value }
+
+        // Even a 0-frame call in a cancelled task throws `CancellationError` instead of succeeding.
+        let emptyTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await executor.process(try AudioSamples(channelCount: 1))
+        }
+        await #expect(throws: CancellationError.self) { _ = try await emptyTask.value }
         #expect(try await executor.process(input).frameCount == input.frameCount)
+
+        // Cancellation occurring during the last rendered block throws `CancellationError`.
+        let unit = try SoundIsolationUnit(
+            sampleRate: 48_000,
+            channelCount: 1,
+            soundType: Quality.standard.soundType,
+            wetDryMixPercent: 100
+        )
+        let shortInput = try AudioSamples(channels: [Array(TestAudio.voice(seconds: 0.1).prefix(512))])
+        let duringLastBlock = Task {
+            try unit.render(shortInput, frameCount: 512) {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        await #expect(throws: CancellationError.self) { _ = try await duringLastBlock.value }
     }
 
     @Test func threeChannelsAreDownmixedByDefault() async throws {
         let input = (1 ... 3).map { TestAudio.voice(seconds: 1, seed: UInt64($0)) }
         let isolator = SoundIsolator()
         let together = try await isolator.isolate(try TestAudio.buffer(input))
-        let average = input[0].indices.map { (input[0][$0] + input[1][$0] + input[2][$0]) * (1 / Float(3)) }
+        let scale = 1.0 / Double(input.count)
+        let average = input[0].indices.map { index in
+            Float((Double(input[0][index]) + Double(input[1][index]) + Double(input[2][index])) * scale)
+        }
         let alone = try await isolator.isolate(try TestAudio.buffer([average]))
 
         #expect(together.buffer.format.channelCount == 3)
@@ -225,7 +348,7 @@ struct SystemSoundIsolationModelTests {
 
     /// Live audio and one buffer give the same samples, whatever the buffer size,
     /// where the system's audio unit is repeatable. See `TestAudio.expectSameRender`.
-    @Test(arguments: Quality.allCases, [480, 1_024, 7_001])
+    @Test(arguments: qualities, [480, 1_024, 7_001])
     func streamGivesTheSameOutputAsOneBuffer(quality: Quality, bufferSize: Int) async throws {
         let input = TestAudio.voice(seconds: 2)
         let isolator = SoundIsolator(model: SystemSoundIsolationModel(quality: quality))
@@ -285,7 +408,7 @@ struct SystemSoundIsolationModelTests {
             soundType: quality.soundType,
             wetDryMixPercent: 100
         )
-        let input = AudioSamples(channels: [TestAudio.voice(seconds: 1)])
+        let input = try AudioSamples(channels: [TestAudio.voice(seconds: 1)])
         return try withStackLowered(by: byteCount) {
             try unit.render(input, frameCount: input.frameCount + unit.latency)
         }
@@ -298,7 +421,7 @@ struct SystemSoundIsolationModelTests {
     ///
     /// Each comparison is of two renders, so `TestAudio.expectSameRender` applies:
     /// on a machine where the unit differs for a cause that is not the stack, a difference does not fail.
-    @Test(arguments: Quality.allCases)
+    @Test(arguments: qualities)
     func outputDoesNotDependOnTheCallersStack(quality: Quality) async throws {
         let expected = try Self.render(stackLoweredBy: 0, quality: quality).channels
         for byteCount in stride(from: 16, through: 128, by: 16) {

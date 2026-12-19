@@ -58,10 +58,10 @@
 
         /// Checks that the package implements the architecture.
         ///
-        /// - Throws: ``SoundIsolationError/unsupportedConfiguration(_:)`` with the reason.
+        /// - Throws: ``SoundIsolationError/unsupportedCheckpoint(_:)`` with the reason.
         func validate() throws {
             func refuse(_ reason: String) -> SoundIsolationError {
-                .unsupportedConfiguration("The Inworld checkpoint is not supported: \(reason).")
+                .unsupportedCheckpoint("The Inworld checkpoint is not supported: \(reason).")
             }
             if causal || dualMode || lookaheadFrames != 0 || modeFilm {
                 throw refuse("the package runs the offline checkpoint, not a causal or dual-mode one")

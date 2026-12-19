@@ -8,7 +8,7 @@
 /// let options = IsolationOptions(channelPolicy: .perChannel)
 /// try await isolator.isolate(contentsOf: interview, to: voices, options: options)
 /// ```
-public struct IsolationOptions: Sendable, Hashable {
+public struct IsolationOptions: Sendable, Equatable {
     /// What the isolator does when the input has more channels than the engine takes.
     ///
     /// The policy applies only when the model's executor takes one channel
@@ -18,7 +18,23 @@ public struct IsolationOptions: Sendable, Hashable {
     ///
     /// With either policy, the output has the input's channel count,
     /// and in each channel the isolated sound and the background add up to the source.
-    public enum ChannelPolicy: String, Sendable, Hashable, CaseIterable {
+    ///
+    /// More policies can be added in future minor releases, so compare values rather than switching exhaustively.
+    public struct ChannelPolicy: Sendable, Hashable, CustomStringConvertible {
+        private enum Kind: String, Sendable, Hashable {
+            case downmix
+            case perChannel
+        }
+
+        private let kind: Kind
+
+        private init(_ kind: Kind) {
+            self.kind = kind
+        }
+
+        /// The name of the policy.
+        public var description: String { kind.rawValue }
+
         /// Average the channels, isolate the sound once, and put the result in every channel.
         ///
         /// The engine runs once, whatever the number of channels.
@@ -26,14 +42,14 @@ public struct IsolationOptions: Sendable, Hashable {
         /// The background of a channel is that channel's source minus the isolated sound,
         /// so the background keeps the differences between the channels,
         /// and ``IsolatedAudio/mixed(backgroundLevel:)`` at a level of 1 is still the source.
-        case downmix
+        public static let downmix = ChannelPolicy(.downmix)
 
         /// Isolate the sound in each channel separately, with one executor for each channel.
         ///
         /// The engine's work grows with the number of channels.
         /// Use this policy when the channels hold different sounds,
         /// such as an interview with one speaker in each channel.
-        case perChannel
+        public static let perChannel = ChannelPolicy(.perChannel)
     }
 
     /// What the isolator does when the input has more channels than the engine takes.

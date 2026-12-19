@@ -24,7 +24,7 @@ final class StreamResampler {
         inputFormat = try PCM.floatFormat(sampleRate: inputRate, channelCount: channelCount)
         outputFormat = try PCM.floatFormat(sampleRate: outputRate, channelCount: channelCount)
         guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedAudioFormat(
                 "Audio at \(inputRate) Hz cannot be resampled to \(outputRate) Hz."
             )
         }
@@ -34,7 +34,7 @@ final class StreamResampler {
 
     /// Resamples the next piece of the stream.
     func convert(_ input: AudioSamples) throws -> AudioSamples {
-        guard input.frameCount > 0 else { return AudioSamples(channelCount: input.channelCount) }
+        guard input.frameCount > 0 else { return AudioSamples(uncheckedChannelCount: input.channelCount) }
         return try run(PCM.buffer(from: input, format: inputFormat), endOfStream: false)
     }
 
@@ -48,7 +48,7 @@ final class StreamResampler {
         let expected = (Double(buffer?.frameLength ?? 0) * ratio).rounded(.up)
         let capacity = AVAudioFrameCount(min(max(4096, expected + 64), Self.maximumBlock))
         var pending = buffer
-        var output = AudioSamples(channelCount: Int(outputFormat.channelCount))
+        var output = AudioSamples(uncheckedChannelCount: Int(outputFormat.channelCount))
         while true {
             guard let chunk = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
                 throw SoundIsolationError.invalidAudio("An audio buffer could not be allocated.")

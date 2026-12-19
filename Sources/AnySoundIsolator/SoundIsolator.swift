@@ -49,7 +49,7 @@ public struct SoundIsolator: Sendable {
     }
 
     /// The engine that isolates the sound.
-    public let model: any SoundIsolationModel
+    private let model: any SoundIsolationModel
 
     /// The sound that the isolator keeps.
     public let sound: Sound
@@ -67,6 +67,12 @@ public struct SoundIsolator: Sendable {
         self.sound = sound
     }
 
+    /// The lowercase path extensions of the audio file types that ``isolate(contentsOf:to:background:options:progress:)`` can write.
+    public static let writableFileExtensions: Set<String> = ["wav", "caf", "m4a"]
+
+    /// The capabilities of the isolator's model.
+    public var capabilities: SoundIsolationCapabilities { model.capabilities }
+
     /// Whether the model is ready to isolate sound.
     public var isAvailable: Bool { model.isAvailable }
 
@@ -82,8 +88,10 @@ public struct SoundIsolator: Sendable {
     /// }
     /// ```
     ///
-    /// - Throws: A ``SoundIsolationError`` when the model cannot run on this device.
+    /// - Throws: A ``SoundIsolationError`` when the model does not support ``sound``
+    ///   or cannot run on this device.
     public func assetInstallationRequest() async throws -> AssetInstallationRequest? {
+        try model.validateSound(sound)
         do {
             return try await model.assetInstallationRequest()
         } catch {
@@ -102,15 +110,20 @@ public struct SoundIsolator: Sendable {
     /// so an engine that returns everything at the end needs memory for the whole file.
     /// The source can be any file that `AVAudioFile` reads.
     /// The destination's path extension selects its type:
-    /// `wav` and `caf` hold Float32 samples and so hold the output exactly;
+    /// `wav` and `caf` hold Float32 samples and so hold the output exactly
+    /// (`wav` requires whole-hertz sample rates; `caf` also preserves fractional rates);
     /// `m4a` holds AAC, which is smaller and is not exact.
     /// The source, the destination, and the background must be different files,
     /// and a destination cannot be a directory.
-    /// The isolator checks both destinations before it opens a file.
+    /// A destination that is a symbolic link must have the same extension, ignoring case, as the file it names.
+    /// The isolator checks both destinations and known encoder format restrictions before staging files;
+    /// any encoder error discovered while creating or writing a staged file still discards temporary files
+    /// and preserves existing destinations.
     ///
     /// The isolator writes each output to a temporary file in the destination's directory.
-    /// When all the audio is written, it moves each temporary file to its destination,
-    /// which replaces an existing file there.
+    /// When all the audio is written, it closes each temporary file, checks for cancellation one final time,
+    /// and then moves each temporary file to its destination, replacing any existing file there.
+    /// Once replacement starts after that final check, it runs to completion.
     /// If isolation fails or is cancelled before that,
     /// the isolator removes the temporary files and leaves each destination as it was:
     /// an existing file keeps its content, and no new file appears.
@@ -136,6 +149,43 @@ public struct SoundIsolator: Sendable {
         options: IsolationOptions = IsolationOptions(),
         progress: Progress? = nil
     ) async throws {
+        try await isolate(
+            contentsOf: source,
+            to: destination,
+            background: background,
+            options: options,
+            progress: progress,
+            afterHeaderValidation: nil,
+            afterClose: nil
+        )
+    }
+
+    /// The entry point with hooks for tests, which the `silence` command also uses in debug builds.
+    ///
+    /// Each hook runs in the caller's task, so it can read the task's cancellation.
+    ///
+    /// - Parameters:
+    ///   - afterHeaderValidation: Runs after the source's header is checked and before any file is created.
+    ///   - afterStaging: Runs after every temporary file is created and before any audio is read.
+    ///   - afterWrite: Runs after each piece of audio is written to the temporary files.
+    ///   - afterClose: Runs after the temporary files are closed and before the last cancellation check.
+    package func isolate(
+        contentsOf source: URL,
+        to destination: URL,
+        background: URL? = nil,
+        options: IsolationOptions = IsolationOptions(),
+        progress: Progress? = nil,
+        afterHeaderValidation: (@Sendable () -> Void)? = nil,
+        afterStaging: (@Sendable () -> Void)? = nil,
+        afterWrite: (@Sendable () -> Void)? = nil,
+        afterClose: (@Sendable () -> Void)? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        // Capture capabilities once for this file isolation call and check the sound before opening any file.
+        let capabilities = model.capabilities
+        guard capabilities.sounds.contains(sound) else {
+            throw SoundIsolationError.unsupportedSound("The model does not isolate \(sound.rawValue).")
+        }
         // Check every location before any file is opened or created.
         let isolatedLocation = try AudioFile.destination(destination)
         let backgroundLocation = try background.map { try AudioFile.destination($0) }
@@ -144,14 +194,31 @@ public struct SoundIsolator: Sendable {
             + (backgroundLocation.map { [$0] } ?? [])
         for (index, location) in locations.enumerated() {
             guard !locations[..<index].contains(where: { AudioFile.isSameFile($0, location) }) else {
-                throw SoundIsolationError.unsupportedConfiguration(
+                throw SoundIsolationError.unsupportedOutput(
                     "The source, the destination, and the background must be different files."
                 )
             }
         }
-        let input = try AudioFile.open(source)
-        let frameCount = input.length
-        let format = input.processingFormat
+        let reader = AudioFileReader(url: source, blockSize: 32_768)
+        let header = try await reader.openHeader()
+        let frameCount = header.length
+        let format = header.format
+        // Validate the actual source header against the model's capabilities and output encoders before staging.
+        do {
+            try SoundIsolationRequest(
+                sound: sound,
+                sampleRate: format.sampleRate,
+                channelCount: Int(format.channelCount)
+            ).validate(for: capabilities)
+            try AudioFile.validateOutputFormat(format, for: isolatedLocation)
+            if let backgroundLocation {
+                try AudioFile.validateOutputFormat(format, for: backgroundLocation)
+            }
+        } catch {
+            await reader.close()
+            throw error
+        }
+        afterHeaderValidation?()
         progress?.totalUnitCount = frameCount
         progress?.completedUnitCount = 0
 
@@ -161,17 +228,33 @@ public struct SoundIsolator: Sendable {
             staged.append(isolatedFile)
             let backgroundFile = try backgroundLocation.map { try StagedAudioFile(destination: $0, format: format) }
             if let backgroundFile { staged.append(backgroundFile) }
-            for try await audio in streamIsolation(contentsOf: source, options: options) {
-                try isolatedFile.write(audio.buffer)
+            afterStaging?()
+            // Read blocks from the same open file whose header was validated above.
+            let fileBuffers = AudioFileBuffers(reader: reader, url: source)
+            let stream = IsolationStream(
+                source: fileBuffers,
+                model: model,
+                sound: sound,
+                options: options,
+                capabilitiesSnapshot: capabilities
+            )
+            for try await audio in stream {
+                try isolatedFile.write(audio.isolatedStorage)
                 try backgroundFile?.write(audio.background())
-                progress?.completedUnitCount = audio.framePosition + AVAudioFramePosition(audio.buffer.frameLength)
+                progress?.completedUnitCount =
+                    audio.framePosition + AVAudioFramePosition(audio.isolatedStorage.frameLength)
+                afterWrite?()
             }
             try Task.checkCancellation()
             // Close each file before its move, so that its header is written.
             for file in staged { file.close() }
+            afterClose?()
+            // Final cancellation check immediately before replacing destinations.
+            try Task.checkCancellation()
             // The background moves first, so a failure of either move leaves the destination as it was.
             for file in staged.reversed() { try file.replaceDestination() }
         } catch {
+            await reader.close()
             for file in staged { file.discard() }
             throw error
         }
@@ -185,12 +268,13 @@ public struct SoundIsolator: Sendable {
     /// - Parameters:
     ///   - source: The location of a file that `AVAudioFile` reads.
     ///   - options: Options for this file, such as the channel policy.
-    /// - Returns: A stream that reads the file when you iterate it.
+    /// - Returns: A sendable asynchronous sequence that reads the file when you iterate it.
     public func streamIsolation(
         contentsOf source: URL,
         options: IsolationOptions = IsolationOptions()
-    ) -> IsolationStream<AudioFileBuffers> {
-        streamIsolation(of: AudioFileBuffers(url: source), options: options)
+    ) -> some AsyncSequence<IsolatedAudio, any Error> & Sendable {
+        let buffers = AudioFileBuffers(url: source, validatesHeaderWithCapabilities: true)
+        return streamIsolation(of: buffers, options: options)
     }
 
     // MARK: - Buffers
@@ -240,19 +324,29 @@ public struct SoundIsolator: Sendable {
         options: IsolationOptions = IsolationOptions()
     ) async throws -> IsolatedAudio {
         try Task.checkCancellation()
+        let capabilities = model.capabilities
+        guard capabilities.sounds.contains(sound) else {
+            throw SoundIsolationError.unsupportedSound("The model does not isolate \(sound.rawValue).")
+        }
+        // Validate the buffer format against model capabilities before converting samples.
+        try SoundIsolationRequest(
+            sound: sound,
+            sampleRate: buffer.format.sampleRate,
+            channelCount: Int(buffer.format.channelCount)
+        ).validate(for: capabilities)
         var intake = Intake()
         let samples = try intake.samples(from: buffer)
         let sampleRate = buffer.format.sampleRate
         let format = try PCM.floatFormat(matching: buffer.format)
 
-        let pipeline = IsolationPipeline(model: model, sound: sound, options: options)
+        let pipeline = IsolationPipeline(model: model, sound: sound, options: options, capabilities: capabilities)
         var pieces = try await pipeline.process(samples, sampleRate: sampleRate)
         try Task.checkCancellation()
         pieces += try await pipeline.finish()
 
         var result = IsolatedSamples(
-            isolated: AudioSamples(channelCount: samples.channelCount),
-            source: AudioSamples(channelCount: samples.channelCount),
+            isolated: AudioSamples(uncheckedChannelCount: samples.channelCount),
+            source: AudioSamples(uncheckedChannelCount: samples.channelCount),
             position: 0
         )
         for piece in pieces {

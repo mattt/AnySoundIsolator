@@ -130,9 +130,11 @@ enum TestAudio {
         } when: {
             Machine.systemUnitCanDiffer
         } matching: { issue in
-            guard case SoundIsolationError.backendFailure(let underlying)? = issue.error else { return false }
-            let error = underlying as NSError
-            return error.domain == NSOSStatusErrorDomain && error.code == Int(kAudioUnitErr_FailedInitialization)
+            guard let error = issue.error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let nsError = underlying as NSError
+            return nsError.domain == NSOSStatusErrorDomain && nsError.code == Int(kAudioUnitErr_FailedInitialization)
         }
     }
 
@@ -435,6 +437,7 @@ struct StandInModel: SoundIsolationModel {
     /// Frames to add to or remove from the end of the output.
     var extraFrames = 0
     var sounds: Set<SoundIsolator.Sound> = [.voice]
+    var customCapabilities: SoundIsolationCapabilities? = nil
     var failure: (any Error & Sendable)? = nil
     /// Counts the executors that the model makes.
     var executors: Counter? = nil
@@ -445,7 +448,26 @@ struct StandInModel: SoundIsolationModel {
     var afterFinish: (@Sendable () async -> Void)? = nil
 
     var availability: Availability<Never> { .available }
-    var supportedSounds: Set<SoundIsolator.Sound> { sounds }
+    var capabilities: SoundIsolationCapabilities {
+        if let customCapabilities { return customCapabilities }
+        let rateSupport: SoundIsolationCapabilities.SampleRateSupport
+        if let sampleRate, sampleRate.isFinite, sampleRate > 0, sampleRate <= PCM.maximumSampleRate {
+            rateSupport = .fixed(sampleRate)
+        } else {
+            rateSupport = .runtimeDetermined
+        }
+        let channelSupport: SoundIsolationCapabilities.ChannelSupport
+        if let channelCount, (1 ... PCM.maximumChannelCount).contains(channelCount) {
+            channelSupport = .exact(channelCount)
+        } else {
+            channelSupport = .runtimeDetermined
+        }
+        return SoundIsolationCapabilities(
+            sounds: sounds,
+            nativeSampleRates: rateSupport,
+            nativeChannels: channelSupport
+        )
+    }
 
     func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
         if let failure { throw failure }
@@ -494,13 +516,13 @@ actor StandInExecutor: SoundIsolationExecutor {
         self.afterProcess = afterProcess
         self.afterFinish = afterFinish
         // The output starts with silence as long as the latency.
-        self.held = AudioSamples(channelCount: channelCount, frameCount: latency)
+        self.held = AudioSamples(uncheckedChannelCount: channelCount, frameCount: latency)
     }
 
     func process(_ input: AudioSamples) throws -> AudioSamples {
         taken += input.frameCount
         try afterProcess?(taken)
-        held.append(AudioSamples(channels: input.channels.map { channel in channel.map { $0 * gain } }))
+        held.append(AudioSamples(equalChannels: input.channels.map { channel in channel.map { $0 * gain } }))
         // Keep the frames that a short output leaves out, so that `finish` can drop them.
         let ready = max(0, held.frameCount + min(0, extraFrames))
         return held.removeFirst(ready / blockSize * blockSize)

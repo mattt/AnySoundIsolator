@@ -8,6 +8,7 @@
 
 #if MLX
     import CryptoKit
+    import Darwin
     import Foundation
     import HuggingFace
     import Synchronization
@@ -39,7 +40,7 @@
 
     /// Locates, checks, and installs a checkpoint in the Hugging Face cache.
     ///
-    /// The store follows AnySpeechRecognizer's `ModelAssetStore`.
+    /// The store follows AnySpeechRecognizer's `ModelAssetStore` and AnySpeechSynthesizer's `CaramelAssetStore`.
     /// swift-huggingface downloads the file at the pinned revision into the cache,
     /// at `<cache>/models--<owner>--<name>/snapshots/<revision>/<path>`, and the runtime loads it in place.
     ///
@@ -52,6 +53,14 @@
     /// A file that was replaced or edited in place has another identity,
     /// reads as not installed, and is hashed again by the next installation.
     /// Callers that install the same checkpoint at the same time share one download.
+    ///
+    /// The store differs from those two in three ways.
+    /// An installation that finds a snapshot entry with a confirmed mismatch removes it and downloads in one run.
+    /// A file that is rejected after the download step needs a second run:
+    /// a download that fails verification, or a corrupt blob without an entry, which the cache links again.
+    /// The store removes a rejected file only while it holds the cache's lock for the blob,
+    /// and only when the entry is still the file that failed.
+    /// A lookup error other than an absent file propagates before any request.
     final class InworldAssetStore: Sendable {
         /// The local state of a checkpoint.
         enum Status: Sendable, Hashable {
@@ -190,13 +199,19 @@
         /// Checks the verification marker against the file's size and identity,
         /// without network access and without computing a digest.
         func status(of checkpoint: InworldCheckpoint) -> Status {
+            verifiedIdentity(of: checkpoint) != nil ? .installed : .missing
+        }
+
+        /// Returns the verified identity of the file on disk when it matches the verification marker,
+        /// or `nil` when the file is absent or unverified.
+        func verifiedIdentity(of checkpoint: InworldCheckpoint) -> FileIdentity? {
             let file = fileURL(for: checkpoint)
             guard let data = try? Data(contentsOf: markerURL(for: checkpoint)),
                 let marker = try? JSONDecoder().decode(VerificationMarker.self, from: data),
                 marker.checkpoint == checkpoint, marker.file == file.standardizedFileURL.path,
                 let identity = Self.fileIdentity(file), identity.size == checkpoint.size, identity == marker.identity
-            else { return .missing }
-            return .installed
+            else { return nil }
+            return identity
         }
 
         /// Whether an installation of the checkpoint is running in this store.
@@ -209,17 +224,39 @@
             installation(for: checkpoint).progress
         }
 
-        /// Downloads the file unless it is in the cache, verifies it, and records it as verified.
+        /// Downloads the file unless a valid copy is in the cache, verifies it, and records it as verified.
         ///
         /// A checkpoint that is already installed returns without network access or digest computation.
-        /// A file that another tool put in the cache is verified and not downloaded again.
-        /// A file that fails verification is removed, so that a later installation downloads it again.
+        /// A valid file that another tool put in the cache is verified and not downloaded again.
+        /// A snapshot entry with a confirmed size or digest mismatch is discarded,
+        /// and the same installation then downloads the file.
+        /// If a writer holds the lock for the blob, the discard removes nothing;
+        /// the entry is still there, so the installation sends no request and throws the mismatch at once.
         ///
+        /// A file that is rejected after the download step is discarded, and the installation throws.
+        /// That file is a download with wrong contents, or a blob that was in the cache without an entry:
+        /// the cache links or copies such a blob and sends no request for the contents.
+        /// The next installation downloads the file.
+        ///
+        /// swift-huggingface publishes the file. When the server's `HEAD` response has an ETag,
+        /// it holds the cache's lock for the blob while it checks the snapshot entry again,
+        /// downloads, and links the entry. An installation that finds no entry waits for that lock,
+        /// without a limit, while another process downloads the same file; cancellation ends the wait.
+        /// The file is in the shared cache before the store verifies it.
+        /// The store never writes a blob or an entry itself; it only removes one that failed verification.
+        ///
+        /// - Parameters:
+        ///   - checkpoint: The file to install.
+        ///   - beforeDiscard: Runs after a cached file fails verification and before it is discarded.
+        ///     Tests replace it.
         /// - Returns: The location of the file in the cache.
         /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)``, a download error,
         ///   a file system error, or `CancellationError`.
         @discardableResult
-        func install(_ checkpoint: InworldCheckpoint) async throws -> URL {
+        func install(
+            _ checkpoint: InworldCheckpoint,
+            beforeDiscard: (@Sendable () -> Void)? = nil
+        ) async throws -> URL {
             let installation = installation(for: checkpoint)
             return try await installation.work.value { [self] in
                 let file = fileURL(for: checkpoint)
@@ -229,16 +266,35 @@
                     return file
                 }
                 excludePackageCacheFromBackup()
-                let marker = markerURL(for: checkpoint)
-                try? FileManager.default.removeItem(at: marker)
+                try? FileManager.default.removeItem(at: markerURL(for: checkpoint))
                 progress.completedUnitCount = 0
+
+                // Verify a file that is already in the cache without a request.
+                // A lookup error other than an absent file ends the installation before any download.
+                let isVerified = try await files.run { [self] in
+                    guard try Self.lookupRegularFileIdentity(file) != nil else { return false }
+                    return try verify(checkpoint, beforeDiscard: beforeDiscard) == nil
+                }
+                if isVerified {
+                    progress.completedUnitCount = checkpoint.size
+                    return file
+                }
+                try Task.checkCancellation()
+
+                // swift-huggingface sets the total of its progress object to the size of a file that it finds,
+                // so the download has an object of its own.
+                let download = Progress(totalUnitCount: checkpoint.size)
+                let observation = download.observe(\.completedUnitCount) { download, _ in
+                    progress.completedUnitCount = min(max(download.completedUnitCount, 0), checkpoint.size)
+                }
+                defer { observation.invalidate() }
                 do {
-                    // A file in the cache at the pinned revision returns without a request.
+                    // An entry that another writer finished in the meantime returns without a download.
                     _ = try await client.downloadFile(
                         at: checkpoint.path,
                         from: Self.repo(checkpoint),
                         revision: checkpoint.revision,
-                        progress: progress
+                        progress: download
                     )
                 } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
                     throw CancellationError()
@@ -256,71 +312,189 @@
         /// The digest reads the whole file, which takes about 90 ms on an M4 Max when the file is in memory,
         /// so it runs on a dispatch queue and not on the caller's actor or Swift's cooperative pool.
         /// It runs in the caller's task and checks for cancellation before each block.
+        /// A file with a confirmed size or digest mismatch is discarded.
         ///
+        /// - Parameters:
+        ///   - checkpoint: The checkpoint whose file is in the cache.
+        ///   - afterFirstCheck: Runs after the size check and before the digest. Tests replace it.
+        ///   - beforeDiscard: Runs after a confirmed mismatch and before the discard. Tests replace it.
         /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)``, a file system error,
         ///   or `CancellationError`.
-        func verifyAndRecord(_ checkpoint: InworldCheckpoint) async throws {
+        func verifyAndRecord(
+            _ checkpoint: InworldCheckpoint,
+            afterFirstCheck: (@Sendable () -> Void)? = nil,
+            beforeDiscard: (@Sendable () -> Void)? = nil
+        ) async throws {
             try await files.run { [self] in
-                // Verify the pinned location, not the returned one,
-                // so that a response for another commit cannot satisfy the checkpoint.
-                let identity = try verify(checkpoint)
-                try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
-                let record = VerificationMarker(
-                    checkpoint: checkpoint,
-                    file: fileURL(for: checkpoint).standardizedFileURL.path,
-                    identity: identity
-                )
-                try JSONEncoder().encode(record).write(to: markerURL(for: checkpoint), options: .atomic)
+                if let reason = try verify(checkpoint, afterFirstCheck: afterFirstCheck, beforeDiscard: beforeDiscard) {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The model file \(checkpoint.path) failed verification: \(reason)"
+                    )
+                }
             }
         }
 
-        /// Checks the size and the SHA-256 digest of the file in the cache,
-        /// and removes the file when either is wrong.
+        /// Checks the file in the cache. Records a valid file, and discards a file with a confirmed mismatch.
         ///
-        /// The identity comes from the open file that is hashed, before and after the digest,
-        /// and the location must still name that file afterward.
-        /// A file that changes during the check is not recorded as verified.
+        /// The check is of the pinned location, not of a location that a download returns,
+        /// so that a response for another commit cannot satisfy the checkpoint.
         ///
-        /// - Returns: The identity of the file that was hashed.
-        private func verify(_ checkpoint: InworldCheckpoint) throws -> FileIdentity {
+        /// - Returns: `nil` when the file is valid and recorded, or the reason for a confirmed mismatch.
+        /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)`` when the check cannot finish:
+        ///   the file is absent, is not a regular file, or changes during the check.
+        ///   Such a file is not discarded.
+        private func verify(
+            _ checkpoint: InworldCheckpoint,
+            afterFirstCheck: (@Sendable () -> Void)? = nil,
+            beforeDiscard: (@Sendable () -> Void)? = nil
+        ) throws -> String? {
             let file = fileURL(for: checkpoint)
-            func reject(_ reason: String) -> SoundIsolationError {
-                discard(file, of: checkpoint)
-                return .assetVerificationFailed("The model file \(checkpoint.path) failed verification: \(reason)")
-            }
-            guard Self.fileIdentity(file) != nil, let reader = try? FileHandle(forReadingFrom: file),
-                let identity = Self.fileIdentity(descriptor: reader.fileDescriptor)
-            else {
+            let identity: FileIdentity
+            let mismatch: String?
+            do {
+                (identity, mismatch) = try Self.check(file, against: checkpoint, afterFirstCheck: afterFirstCheck)
+            } catch let error as POSIXError where error.code == .ENOENT {
                 throw SoundIsolationError.assetVerificationFailed(
                     "The model file \(checkpoint.path) is not in the cache at the pinned revision."
                 )
             }
-            defer { try? reader.close() }
-            guard identity.size == checkpoint.size else {
-                throw reject("expected \(checkpoint.size) bytes, received \(identity.size) bytes.")
+            if let mismatch {
+                beforeDiscard?()
+                try discard(checkpoint, rejected: identity)
+                return mismatch
             }
-            let digest = try Self.sha256(of: reader)
-            guard Self.fileIdentity(descriptor: reader.fileDescriptor) == identity,
-                Self.fileIdentity(file) == identity
-            else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The model file \(checkpoint.path) changed while it was verified."
-                )
-            }
-            guard digest == checkpoint.sha256 else {
-                throw reject("expected SHA-256 \(checkpoint.sha256), received \(digest).")
-            }
-            return identity
+            try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
+            let record = VerificationMarker(
+                checkpoint: checkpoint,
+                file: file.standardizedFileURL.path,
+                identity: identity
+            )
+            try JSONEncoder().encode(record).write(to: markerURL(for: checkpoint), options: .atomic)
+            return nil
         }
 
-        /// Removes the file's entry in the snapshot and the blob that it links to.
-        private func discard(_ file: URL, of checkpoint: InworldCheckpoint) {
-            let target = file.resolvingSymlinksInPath()
-            let blobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model).resolvingSymlinksInPath()
-            if target.deletingLastPathComponent().path == blobs.path {
-                try? FileManager.default.removeItem(at: target)
+        /// Compares the size and the SHA-256 digest of a regular file with those of a checkpoint.
+        ///
+        /// The identity comes from the open file that is hashed, before and after the digest,
+        /// and the location must still name that file afterward.
+        ///
+        /// - Returns: The identity of the file that was read, and the reason for a confirmed mismatch,
+        ///   or `nil` for the reason when the file is valid.
+        /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)`` when the file is not regular
+        ///   or changes during the check, a `POSIXError` when it cannot be opened or read,
+        ///   or `CancellationError`.
+        private static func check(
+            _ file: URL,
+            against checkpoint: InworldCheckpoint,
+            afterFirstCheck: (@Sendable () -> Void)? = nil
+        ) throws -> (identity: FileIdentity, mismatch: String?) {
+            try withOpenRegularFile(at: file) { descriptor, identity in
+                guard identity.size == checkpoint.size else {
+                    return (identity, "expected \(checkpoint.size) bytes, received \(identity.size) bytes.")
+                }
+                afterFirstCheck?()
+                var hasher = SHA256()
+                let byteCount = try readBounded(
+                    descriptor: descriptor,
+                    expectedSize: checkpoint.size,
+                    chunkSize: 1 << 20,
+                    url: file
+                ) { hasher.update(bufferPointer: $0) }
+                guard byteCount == checkpoint.size,
+                    fileIdentity(descriptor: descriptor) == identity,
+                    fileIdentity(file) == identity
+                else {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The model file \(checkpoint.path) changed while it was verified."
+                    )
+                }
+                let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                guard digest == checkpoint.sha256 else {
+                    return (identity, "expected SHA-256 \(checkpoint.sha256), received \(digest).")
+                }
+                return (identity, nil)
             }
-            try? FileManager.default.removeItem(at: file)
+        }
+
+        /// The location of the checkpoint's blob in the cache, which has the name of its SHA-256 digest.
+        ///
+        /// The location does not resolve symbolic links, because `HubCache.lockPath(for:)` puts the lock
+        /// under `<cache>/.locks` only for a location under the cache directory as it was given.
+        func blobURL(for checkpoint: InworldCheckpoint) -> URL {
+            cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model)
+                .appendingPathComponent(checkpoint.sha256)
+        }
+
+        /// Removes the snapshot entry of a file that failed verification, and the checkpoint's own blob.
+        ///
+        /// The cache is shared, so the store holds the cache's lock for the blob while it removes anything.
+        /// When a writer holds the lock, the store changes nothing:
+        /// a blob that looks truncated can be a copy that the writer has not finished.
+        /// Under the lock, the entry must still be the file that failed, so an entry that was repaired stays.
+        /// A writer that does not take the lock can still replace the entry between that check and the removal;
+        /// the next installation then makes the entry again.
+        ///
+        /// The entry can link to the blob of another file, which is good where it belongs.
+        /// So the only blob that the store removes is `blobs/<sha256>`, the checkpoint's own.
+        /// When the entry links to that blob, the blob is the file that failed.
+        /// Otherwise the entry is a file of its own or a link to another blob.
+        /// The cache makes such a copy when it cannot make a symbolic link, and it keeps a blob that exists,
+        /// so a corrupt blob would come back as a copy in each installation.
+        /// The store then checks the blob itself, under the same lock,
+        /// and removes it only for a confirmed mismatch, when it is still the file that was read.
+        /// A valid blob stays, and the next download links or copies it without a request.
+        /// AnySpeechRecognizer and AnySpeechSynthesizer remove without the lock.
+        ///
+        /// - Throws: `CancellationError` when the task is cancelled during the check of the blob.
+        ///   Nothing is removed then.
+        private func discard(_ checkpoint: InworldCheckpoint, rejected: FileIdentity) throws {
+            let entry = fileURL(for: checkpoint)
+            let blob = blobURL(for: checkpoint)
+            guard let lock = Self.tryAcquireCacheLock(for: blob, in: cache) else { return }
+            defer {
+                flock(lock, LOCK_UN)
+                close(lock)
+            }
+            guard Self.fileIdentity(entry) == rejected else { return }
+            let target = entry.resolvingSymlinksInPath()
+            let blobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model).resolvingSymlinksInPath()
+            if target.deletingLastPathComponent().path == blobs.path, target.lastPathComponent == checkpoint.sha256 {
+                try? FileManager.default.removeItem(at: target)
+            } else {
+                do {
+                    let (identity, mismatch) = try Self.check(blob, against: checkpoint)
+                    if mismatch != nil, Self.fileIdentity(blob) == identity {
+                        try? FileManager.default.removeItem(at: blob)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // The blob is absent, or its check could not finish. It stays as it is.
+                }
+            }
+            try? FileManager.default.removeItem(at: entry)
+        }
+
+        /// Takes the Hugging Face cache's lock for a location, without waiting.
+        ///
+        /// The lock is an exclusive `flock` on `<cache>/.locks/<location>.lock`,
+        /// which swift-huggingface and `huggingface_hub` hold while they write a blob.
+        ///
+        /// - Returns: The open descriptor that holds the lock, or `nil` when another writer holds it
+        ///   or the lock file cannot be opened. The caller unlocks and closes the descriptor.
+        static func tryAcquireCacheLock(for location: URL, in cache: HubCache) -> Int32? {
+            let lockFile = cache.lockPath(for: location).appendingPathExtension("lock")
+            try? FileManager.default.createDirectory(
+                at: lockFile.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let descriptor = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
+            guard descriptor >= 0 else { return nil }
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                close(descriptor)
+                return nil
+            }
+            return descriptor
         }
 
         /// Keeps the files in the package's own cache out of device backups.
@@ -359,6 +533,28 @@
             return FileIdentity(info)
         }
 
+        /// Returns the identity of the regular file at a location, following symbolic links,
+        /// or `nil` when nothing is there: a missing path or a broken link (`ENOENT`).
+        ///
+        /// - Throws: `POSIXError` for another `stat` error, such as a directory without permission,
+        ///   or ``SoundIsolationError/assetVerificationFailed(_:)`` when the location names
+        ///   something other than a regular file, such as a directory.
+        ///   That error reports that the check could not finish, not that the contents are wrong.
+        static func lookupRegularFileIdentity(_ url: URL) throws -> FileIdentity? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else {
+                let code = errno
+                if code == ENOENT { return nil }
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The file \(url.lastPathComponent) is not a regular file."
+                )
+            }
+            return FileIdentity(info)
+        }
+
         /// The identity of an open regular file.
         static func fileIdentity(descriptor: Int32) -> FileIdentity? {
             var info = stat()
@@ -366,25 +562,75 @@
             return FileIdentity(info)
         }
 
-        /// The lowercase hexadecimal SHA-256 digest of a file's contents.
-        static func sha256(of url: URL) throws -> String {
-            let reader = try FileHandle(forReadingFrom: url)
-            defer { try? reader.close() }
-            return try sha256(of: reader)
+        /// Opens `url` with `O_RDONLY | O_NONBLOCK`, verifies via `fstat` that the open descriptor refers to
+        /// a regular file, and invokes `body` while the descriptor remains open.
+        static func withOpenRegularFile<T>(
+            at url: URL,
+            afterOpen: (@Sendable () -> Void)? = nil,
+            _ body: (Int32, FileIdentity) throws -> T
+        ) throws -> T {
+            try Task.checkCancellation()
+            let fd = open(url.path, O_RDONLY | O_NONBLOCK)
+            guard fd >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            defer { close(fd) }
+            afterOpen?()
+            guard let identity = fileIdentity(descriptor: fd) else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The file \(url.lastPathComponent) is not a regular file."
+                )
+            }
+            return try body(fd, identity)
         }
 
-        /// The lowercase hexadecimal SHA-256 digest of an open file, from its current position to its end.
-        static func sha256(of reader: FileHandle) throws -> String {
-            var hasher = SHA256()
-            // Each read returns an autoreleased buffer.
-            // A pool for each block keeps the memory of the whole file from staying resident.
-            while try autoreleasepool(invoking: {
+        /// Reads at most `expectedSize` bytes from `descriptor`, checking cancellation before each chunk,
+        /// and probes one extra byte afterward so a growing file fails instead of reading past `expectedSize`.
+        static func readBounded(
+            descriptor fd: Int32,
+            expectedSize: Int64,
+            chunkSize: Int,
+            url: URL,
+            onChunk: (UnsafeRawBufferPointer) throws -> Void
+        ) throws -> Int64 {
+            var remaining = expectedSize
+            var totalRead: Int64 = 0
+            let bufferCapacity = Int(min(Int64(max(chunkSize, 1)), max(expectedSize, 1)))
+            var buffer = [UInt8](repeating: 0, count: bufferCapacity)
+            while remaining > 0 {
                 try Task.checkCancellation()
-                guard let block = try reader.read(upToCount: 1 << 20), !block.isEmpty else { return false }
-                hasher.update(data: block)
-                return true
-            }) {}
-            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                let toRead = Int(min(Int64(buffer.count), remaining))
+                let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
+                    read(fd, rawBuffer.baseAddress, toRead)
+                }
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if bytesRead == 0 { break }
+                try buffer.withUnsafeBytes { rawBuffer in
+                    try onChunk(UnsafeRawBufferPointer(rebasing: rawBuffer.prefix(bytesRead)))
+                }
+                totalRead += Int64(bytesRead)
+                remaining -= Int64(bytesRead)
+            }
+            if totalRead == expectedSize {
+                var extraByte: UInt8 = 0
+                while true {
+                    let probe = read(fd, &extraByte, 1)
+                    if probe < 0 && errno == EINTR { continue }
+                    if probe < 0 {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    if probe > 0 {
+                        throw SoundIsolationError.assetVerificationFailed(
+                            "The file \(url.lastPathComponent) grew while it was read."
+                        )
+                    }
+                    break
+                }
+            }
+            return totalRead
         }
     }
 
