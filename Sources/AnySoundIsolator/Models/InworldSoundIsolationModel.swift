@@ -211,8 +211,9 @@
         ///
         /// This method downloads nothing.
         /// The request's ``AssetInstallationRequest/downloadAndInstall()`` downloads the file and verifies it.
-        /// A valid file that is already in the Hugging Face cache is verified and not downloaded again;
-        /// a cached file that fails verification is replaced with a fresh download.
+        /// A valid file that is already in the Hugging Face cache is verified and not downloaded again.
+        /// A cached file with a confirmed size or digest mismatch is replaced with a fresh download;
+        /// if the file changes while it is verified, installation throws without replacing it.
         /// Requests that run at the same time share one download.
         ///
         /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unavailableModel``

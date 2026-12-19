@@ -296,13 +296,38 @@
                 let beforeIdentity = try #require(InworldAssetStore.fileIdentity(blob))
                 #expect(!FileManager.default.fileExists(atPath: snapshot.path))
 
-                // 1. Cancel during the second hash (checking the existing shared blob after download).
-                let cancelled = Task {
-                    try await store.install(checkpoint) {
-                        withUnsafeCurrentTask { $0?.cancel() }
-                    }
+                // 1a. Cancel mid-hash (block 1 of 3) while checking the existing shared blob after download.
+                let midHashCancelled = Task {
+                    try await store.install(
+                        checkpoint,
+                        onExistingBlobHashBlock: {
+                            withUnsafeCurrentTask { $0?.cancel() }
+                        }
+                    )
                 }
-                await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
+                await #expect(throws: CancellationError.self) { _ = try await midHashCancelled.value }
+                #expect(InworldAssetStore.fileIdentity(blob) == beforeIdentity)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+
+                // 1b. Cancel on the last hash block (block 3 of 3) so hashing finishes and execution reaches
+                // the cancellation check immediately before `cache.storeFile(...)`.
+                let blocksHashed = Mutex(0)
+                let lastBlockCancelled = Task {
+                    try await store.install(
+                        checkpoint,
+                        onExistingBlobHashBlock: {
+                            let count = blocksHashed.withLock { count -> Int in
+                                count += 1
+                                return count
+                            }
+                            if count == 3 {
+                                withUnsafeCurrentTask { $0?.cancel() }
+                            }
+                        }
+                    )
+                }
+                await #expect(throws: CancellationError.self) { _ = try await lastBlockCancelled.value }
+                #expect(blocksHashed.withLock { $0 } == 3)
                 #expect(InworldAssetStore.fileIdentity(blob) == beforeIdentity)
                 #expect(!FileManager.default.fileExists(atPath: snapshot.path))
 
