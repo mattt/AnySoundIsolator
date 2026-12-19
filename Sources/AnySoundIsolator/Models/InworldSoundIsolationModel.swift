@@ -95,6 +95,7 @@
             /// A copy of `denoiser.safetensors` that the app supplies.
             ///
             /// The model uses the file as it is, and neither downloads it nor verifies its digest.
+            /// Supplied checkpoint files must be regular files no larger than 1 GiB.
             public static func file(_ url: URL) -> Assets {
                 Assets(.file(url.isFileURL ? url.standardizedFileURL : url))
             }

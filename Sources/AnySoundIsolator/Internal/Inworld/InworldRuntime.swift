@@ -1,4 +1,5 @@
 #if MLX
+    import Darwin
     import Foundation
     import MLX
     import Synchronization
@@ -71,6 +72,15 @@
     /// The runtime is isolated to ``InworldDevice``,
     /// so loading and rendering run on its thread, and the streams that share a runtime render in turn.
     @InworldDevice final class InworldRuntime {
+        /// Maximum checkpoint file size the runtime reads into memory (1 GiB).
+        ///
+        /// The released offline checkpoint is 256 MB; this bound prevents unbounded allocation
+        /// when a caller supplies a huge or sparse file through ``InworldSoundIsolationModel/Assets/file(_:)``.
+        nonisolated static let maximumCheckpointByteCount: Int64 = 1 << 30
+
+        /// Runs blocking checkpoint reads off Swift's cooperative thread pool.
+        private nonisolated static let files = BlockingFileWork(label: "AnySoundIsolator.InworldRuntime.files")
+
         /// The sample rate of the audio that the network reads and writes, in hertz.
         nonisolated let sampleRate: Int
         /// The number of samples in a window.
@@ -94,12 +104,22 @@
 
         /// Loads a checkpoint from verified safetensors bytes.
         ///
+        /// Validates every tensor's byte range against `data` before handing the bytes to MLX
+        /// and evaluates tensors one at a time so older MLX memory readers cannot silently read
+        /// past the end of `data` or race on a shared reader offset.
+        ///
         /// - Parameters:
         ///   - data: The safetensors payload already read from a verified file handle.
         ///   - name: The file name for error messages.
+        ///   - evaluate: Evaluates each tensor array; tests replace this to inject evaluation errors.
         /// - Throws: A ``SoundIsolationError`` when the bytes are not a checkpoint that the package runs,
         ///   or an MLX error when the payload cannot be parsed or evaluated.
-        convenience init(data: Data, name: String) throws {
+        convenience init(
+            data: Data,
+            name: String,
+            evaluate: ([MLXArray]) throws -> Void = { try checkedEval($0) }
+        ) throws {
+            try Self.validateSafetensors(data: data, name: name)
             let (arrays, metadata) = try loadArraysAndMetadata(data: data)
             guard let json = metadata["config"] else {
                 throw SoundIsolationError.unsupportedCheckpoint(
@@ -116,7 +136,11 @@
             }
             let network = try Device.withDefaultDevice(.gpu) {
                 let network = try InworldNetwork(configuration: configuration, weights: arrays)
-                try checkedEval(Array(arrays.values))
+                for key in arrays.keys.sorted() {
+                    if let tensor = arrays[key] {
+                        try evaluate([tensor])
+                    }
+                }
                 return network
             }
             let (chunk, overlap) = configuration.windowSamples
@@ -126,6 +150,97 @@
                 overlap: overlap,
                 forward: compile(inputs: [], outputs: []) { network($0) }
             )
+        }
+
+        /// Validates a safetensors payload's header and every tensor's byte range against `data`.
+        nonisolated static func validateSafetensors(data: Data, name: String) throws {
+            guard data.count >= 8 else {
+                throw SoundIsolationError.unsupportedCheckpoint(
+                    "\(name) is not a valid safetensors file: the file is shorter than the 8-byte header length."
+                )
+            }
+            var rawHeaderLength: UInt64 = 0
+            withUnsafeMutableBytes(of: &rawHeaderLength) { destination in
+                _ = data.copyBytes(to: destination, from: 0 ..< 8)
+            }
+            let headerLength = UInt64(littleEndian: rawHeaderLength)
+            guard headerLength > 0, headerLength <= UInt64(data.count - 8) else {
+                throw SoundIsolationError.unsupportedCheckpoint(
+                    "\(name) is not a valid safetensors file: its header length (\(headerLength)) exceeds the file size."
+                )
+            }
+            let headerEnd = 8 + Int(headerLength)
+            let headerObject: Any
+            do {
+                headerObject = try JSONSerialization.jsonObject(with: data.subdata(in: 8 ..< headerEnd))
+            } catch {
+                throw SoundIsolationError.unsupportedCheckpoint(
+                    "\(name) is not a valid safetensors file: its header is not valid JSON."
+                )
+            }
+            guard let header = headerObject as? [String: Any] else {
+                throw SoundIsolationError.unsupportedCheckpoint(
+                    "\(name) is not a valid safetensors file: its header is not a JSON object."
+                )
+            }
+            let payloadLength = Int64(data.count - headerEnd)
+            let dtypeByteWidths: [String: Int64] = [
+                "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+                "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+                "I32": 4, "U32": 4, "F32": 4,
+                "I64": 8, "U64": 8, "F64": 8, "C64": 8,
+                "C128": 16,
+            ]
+            for (tensorName, rawEntry) in header where tensorName != "__metadata__" {
+                guard let entry = rawEntry as? [String: Any],
+                    let dtype = entry["dtype"] as? String,
+                    let shapeNumbers = entry["shape"] as? [NSNumber],
+                    let offsetNumbers = entry["data_offsets"] as? [NSNumber],
+                    offsetNumbers.count == 2
+                else {
+                    throw SoundIsolationError.unsupportedCheckpoint(
+                        "\(name) is not a valid safetensors file: tensor \(tensorName) has a malformed header entry."
+                    )
+                }
+                guard let start = nonNegativeInt64(offsetNumbers[0]),
+                    let end = nonNegativeInt64(offsetNumbers[1]),
+                    start <= end, end <= payloadLength
+                else {
+                    throw SoundIsolationError.unsupportedCheckpoint(
+                        "\(name) is not a valid safetensors file: tensor \(tensorName) byte range exceeds the payload."
+                    )
+                }
+                var elementCount: Int64 = 1
+                for dimensionNumber in shapeNumbers {
+                    guard let dimension = nonNegativeInt64(dimensionNumber) else {
+                        throw SoundIsolationError.unsupportedCheckpoint(
+                            "\(name) is not a valid safetensors file: tensor \(tensorName) has an invalid shape."
+                        )
+                    }
+                    let (product, overflow) = elementCount.multipliedReportingOverflow(by: dimension)
+                    guard !overflow else {
+                        throw SoundIsolationError.unsupportedCheckpoint(
+                            "\(name) is not a valid safetensors file: tensor \(tensorName) shape overflows."
+                        )
+                    }
+                    elementCount = product
+                }
+                if let byteWidth = dtypeByteWidths[dtype] {
+                    let (expectedBytes, overflow) = elementCount.multipliedReportingOverflow(by: byteWidth)
+                    guard !overflow, end - start == expectedBytes else {
+                        throw SoundIsolationError.unsupportedCheckpoint(
+                            "\(name) is not a valid safetensors file: tensor \(tensorName) byte length does not match its shape."
+                        )
+                    }
+                }
+            }
+        }
+
+        private nonisolated static func nonNegativeInt64(_ number: NSNumber) -> Int64? {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+            let value = number.int64Value
+            guard value >= 0, Double(value) == number.doubleValue else { return nil }
+            return value
         }
 
         /// Loads a checkpoint from a file URL by reading its bytes through a checked file handle.
@@ -140,34 +255,72 @@
             try self.init(data: data, name: url.lastPathComponent)
         }
 
-        /// Reads a file's bytes through one open file descriptor whose identity matches `expectedIdentity`
-        /// both before and after reading, closing path-swap races and avoiding filename extension restrictions.
+        /// Reads at most `expectedIdentity.size` bytes through one non-blocking file descriptor whose identity
+        /// matches `expectedIdentity` both before and after reading.
+        ///
+        /// Enforces `maximumByteCount` before allocating, opens with `O_NONBLOCK` so a swap to a FIFO cannot
+        /// block indefinitely, rejects non-regular files via `fstat`, and probes for EOF so a growing file fails.
         nonisolated static func readVerifiedData(
             from url: URL,
             matching expectedIdentity: InworldAssetStore.FileIdentity,
-            afterOpen: (@Sendable () -> Void)? = nil
+            maximumByteCount: Int64 = maximumCheckpointByteCount,
+            afterOpen: (@Sendable () -> Void)? = nil,
+            afterRead: (@Sendable () -> Void)? = nil
         ) throws -> Data {
             try Task.checkCancellation()
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
+            guard expectedIdentity.size > 0, expectedIdentity.size <= maximumByteCount else {
+                throw SoundIsolationError.unsupportedCheckpoint(
+                    "\(url.lastPathComponent) is \(expectedIdentity.size) bytes; checkpoints must be between 1 and \(maximumByteCount) bytes."
+                )
+            }
+            let fd = open(url.path, O_RDONLY | O_NONBLOCK)
+            guard fd >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            defer { close(fd) }
             afterOpen?()
-            guard let before = InworldAssetStore.fileIdentity(descriptor: handle.fileDescriptor),
+            guard let before = InworldAssetStore.fileIdentity(descriptor: fd),
                 before == expectedIdentity
             else {
                 throw SoundIsolationError.assetVerificationFailed(
                     "The checkpoint file \(url.lastPathComponent) changed before it was read."
                 )
             }
-            var data = Data()
-            if before.size > 0, before.size <= Int64(Int.max) {
-                data.reserveCapacity(Int(before.size))
-            }
-            while true {
+            let expectedSize = Int(expectedIdentity.size)
+            var data = Data(capacity: expectedSize)
+            let chunkSize = min(4 << 20, expectedSize)
+            var buffer = [UInt8](repeating: 0, count: chunkSize)
+            while data.count < expectedSize {
                 try Task.checkCancellation()
-                guard let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty else { break }
-                data.append(chunk)
+                let toRead = min(buffer.count, expectedSize - data.count)
+                let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
+                    read(fd, rawBuffer.baseAddress, toRead)
+                }
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if bytesRead == 0 { break }
+                data.append(contentsOf: buffer[..<bytesRead])
             }
-            guard InworldAssetStore.fileIdentity(descriptor: handle.fileDescriptor) == expectedIdentity,
+            if data.count == expectedSize {
+                var extraByte: UInt8 = 0
+                while true {
+                    let probe = read(fd, &extraByte, 1)
+                    if probe < 0 && errno == EINTR { continue }
+                    if probe < 0 {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    if probe > 0 {
+                        throw SoundIsolationError.assetVerificationFailed(
+                            "The checkpoint file \(url.lastPathComponent) grew while it was read."
+                        )
+                    }
+                    break
+                }
+            }
+            afterRead?()
+            guard InworldAssetStore.fileIdentity(descriptor: fd) == expectedIdentity,
                 Int64(data.count) == expectedIdentity.size
             else {
                 throw SoundIsolationError.assetVerificationFailed(
@@ -343,8 +496,10 @@
                             "The Inworld checkpoint is not at \(url.path)."
                         )
                     }
-                    // Read bytes through one file descriptor checked against `identity` before and after reading.
-                    let data = try Self.readVerifiedData(from: url, matching: identity)
+                    // Read bytes off the cooperative pool through one non-blocking descriptor checked before and after.
+                    let data = try await Self.files.run {
+                        try Self.readVerifiedData(from: url, matching: identity)
+                    }
                     runtime = try await Self.load(data: data, name: url.lastPathComponent)
                 }
                 entries.withLock { $0[key]?.runtime = runtime }

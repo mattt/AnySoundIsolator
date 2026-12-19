@@ -1,5 +1,6 @@
 #if MLX
     import AVFoundation
+    import Darwin
     import Foundation
     import MLX
     import Synchronization
@@ -633,7 +634,26 @@
                 }
                 #expect(InworldAssetStore.fileIdentity(link) == identityA)
 
-                // 3. A truncated safetensors payload throws a `SoundIsolationError` instead of trapping in `eval`.
+                // 3. A same-size in-place edit after reading is caught by the second descriptor check.
+                let editable = directory.appending(path: "editable.safetensors")
+                try Data(repeating: 7, count: 64).write(to: editable)
+                let editableIdentity = try #require(InworldAssetStore.fileIdentity(editable))
+                #expect {
+                    _ = try InworldRuntime.readVerifiedData(from: editable, matching: editableIdentity) {
+                        // Do nothing after open so the first fstat succeeds.
+                    } afterRead: {
+                        // Modify one byte in place after reading finishes, keeping size and inode identical.
+                        if let handle = try? FileHandle(forUpdating: editable) {
+                            try? handle.seek(toOffset: 0)
+                            try? handle.write(contentsOf: Data([9]))
+                            try? handle.close()
+                        }
+                    }
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+
+                // 4. A truncated safetensors payload is rejected before MLX reads any tensor bytes.
                 let truncated = directory.appending(path: "truncated.safetensors")
                 let fullBytes = try Data(contentsOf: binCheckpoint)
                 // Keep the valid JSON header and cut the tensor payload in half.
@@ -646,8 +666,79 @@
                         for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
                     )
                 } throws: { error in
-                    (error as? SoundIsolationError)?.kind == .backendFailure
+                    (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
                 }
+
+                // 5. An evaluation error during tensor materialization throws and wraps as `backendFailure`.
+                struct EvaluationFailure: Error {}
+                await #expect {
+                    _ = try await InworldRuntime(data: fullBytes, name: "small.safetensors") { _ in
+                        throw EvaluationFailure()
+                    }
+                } throws: { error in
+                    error is EvaluationFailure
+                }
+                let wrapped = try #require(isolationError(EvaluationFailure()) as? SoundIsolationError)
+                #expect(wrapped.kind == .backendFailure)
+                #expect(wrapped.underlyingError is EvaluationFailure)
+            }
+        }
+
+        /// Checkpoint reading enforces the documented size limit before allocation, stops at the expected length
+        /// if a file grows, and opens with `O_NONBLOCK` so a swap to a FIFO cannot hang.
+        @Test func checkpointReadBoundsSparseGrowingAndFIFOSwaps() async throws {
+            try await withTemporaryDirectory { directory in
+                // 1. A huge sparse file exceeding `maximumCheckpointByteCount` fails before allocation.
+                let sparse = directory.appending(path: "sparse.safetensors")
+                let fd = open(sparse.path, O_CREAT | O_RDWR | O_TRUNC, 0o600)
+                try #require(fd >= 0)
+                let oversized = InworldRuntime.maximumCheckpointByteCount + 4_096
+                #expect(ftruncate(fd, off_t(oversized)) == 0)
+                close(fd)
+                let sparseModel = InworldSoundIsolationModel(assets: .file(sparse))
+                await #expect {
+                    _ = try await sparseModel.makeExecutor(
+                        for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                    )
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
+                }
+
+                // 2. A file that grows after open is refused without reading past the expected length.
+                let growing = directory.appending(path: "growing.safetensors")
+                try Data(repeating: 3, count: 64).write(to: growing)
+                let growingIdentity = try #require(InworldAssetStore.fileIdentity(growing))
+                #expect {
+                    _ = try InworldRuntime.readVerifiedData(from: growing, matching: growingIdentity) {
+                        if let handle = try? FileHandle(forUpdating: growing) {
+                            _ = try? handle.seekToEnd()
+                            try? handle.write(contentsOf: Data(repeating: 4, count: 32))
+                            try? handle.close()
+                        }
+                    }
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+
+                // 3. Swapping a checkpoint symlink to a FIFO with no writer fails promptly instead of blocking.
+                let regular = directory.appending(path: "regular.safetensors")
+                try Data(repeating: 5, count: 64).write(to: regular)
+                let fifo = directory.appending(path: "pipe.fifo")
+                #expect(mkfifo(fifo.path, 0o600) == 0)
+                let link = directory.appending(path: "link.safetensors")
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: regular)
+                let regularIdentity = try #require(InworldAssetStore.fileIdentity(link))
+
+                try FileManager.default.removeItem(at: link)
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fifo)
+                let clock = ContinuousClock()
+                let started = clock.now
+                #expect {
+                    _ = try InworldRuntime.readVerifiedData(from: link, matching: regularIdentity)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+                #expect(clock.now - started < .seconds(2))
             }
         }
 
@@ -780,9 +871,11 @@
                     return error.message.contains("band_embedding")
                 }
 
-                // A corrupt/unreadable file is wrapped in `backendFailure` at both entry points.
-                let unreadable = directory.appending(path: "corrupt.safetensors")
-                try Data("not a valid safetensors file".utf8).write(to: unreadable)
+                // An unreadable file (permission denied) is wrapped in `backendFailure` at both entry points.
+                let unreadable = directory.appending(path: "unreadable.safetensors")
+                try Data(repeating: 1, count: 64).write(to: unreadable)
+                #expect(chmod(unreadable.path, 0) == 0)
+                defer { _ = chmod(unreadable.path, 0o600) }
                 let unreadableModel = InworldSoundIsolationModel(assets: .file(unreadable))
 
                 await #expect {
