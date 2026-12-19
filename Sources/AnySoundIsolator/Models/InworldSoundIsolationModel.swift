@@ -278,9 +278,12 @@
                 throw SoundIsolationError.unavailableModel("The Inworld model needs Apple silicon.")
             #endif
             try Task.checkCancellation()
-            return InworldSoundIsolationExecutor(
-                runtime: try await InworldRuntime.shared(contentsOf: file, expectedIdentity: expectedIdentity)
-            )
+            do {
+                let runtime = try await InworldRuntime.shared(contentsOf: file, expectedIdentity: expectedIdentity)
+                return InworldSoundIsolationExecutor(runtime: runtime)
+            } catch {
+                throw isolationError(error)
+            }
         }
     }
 

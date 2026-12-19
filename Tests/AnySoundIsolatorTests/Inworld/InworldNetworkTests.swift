@@ -553,5 +553,52 @@
                 }
             }
         }
+
+        /// A missing tensor and an unreadable checkpoint file produce consistent `SoundIsolationError` kinds
+        /// through both `SoundIsolator` and `InworldSoundIsolationModel.makeExecutor(for:)`.
+        @Test func missingWeightAndUnreadableFileThrowConsistentErrors() async throws {
+            try await withTemporaryDirectory { directory in
+                let missingWeight = directory.appending(path: "missing-weight.safetensors")
+                try InworldFixture.writeSmallCheckpoint(to: missingWeight) { arrays in
+                    #expect(arrays.removeValue(forKey: "band_embedding") != nil)
+                }
+                let missingModel = InworldSoundIsolationModel(assets: .file(missingWeight))
+                let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                let buffer = try TestAudio.buffer([TestAudio.voice(seconds: 0.1)])
+
+                await #expect {
+                    _ = try await missingModel.makeExecutor(for: request)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return error.message.contains("band_embedding")
+                }
+                await #expect {
+                    _ = try await SoundIsolator(model: missingModel).isolate(buffer)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return error.message.contains("band_embedding")
+                }
+
+                // A corrupt/unreadable file is wrapped in `backendFailure` at both entry points.
+                let unreadable = directory.appending(path: "corrupt.safetensors")
+                try Data("not a valid safetensors file".utf8).write(to: unreadable)
+                let unreadableModel = InworldSoundIsolationModel(assets: .file(unreadable))
+
+                await #expect {
+                    _ = try await unreadableModel.makeExecutor(for: request)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .backendFailure
+                }
+                await #expect {
+                    _ = try await SoundIsolator(model: unreadableModel).isolate(buffer)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .backendFailure
+                }
+            }
+        }
     }
 #endif
