@@ -122,7 +122,8 @@
         }
 
         /// Cleanup holds the cache's lock for the blob and keeps an entry that was repaired,
-        /// and its lock file is in `.locks` even when the cache directory is a symbolic link.
+        /// its lock file is in `.locks` even when the cache directory is a symbolic link,
+        /// and it removes a corrupt blob of the checkpoint that the rejected entry does not link to.
         @Test func cleanupLeavesLockedOrReplacedFilesIntact() async throws {
             try await withTemporaryDirectory { root in
                 var corrupt = data
@@ -212,10 +213,10 @@
                 #expect(try Data(contentsOf: snapshot) == data)
                 #expect(!FileManager.default.fileExists(atPath: blob.appendingPathExtension("lock").path))
 
-                // 3. Two faults at once take two installations: the entry links to a corrupt blob of another name,
+                // 3. Two faults at once: the entry links to a corrupt blob of another name,
                 // and `blobs/<sha256>` still holds the corrupt bytes of part 1.
-                // The first installation removes the entry, links the checkpoint's own blob, rejects it,
-                // and removes it. The second installation downloads.
+                // One installation removes the entry, checks the checkpoint's own blob and removes it,
+                // and downloads the file.
                 var corrupt2 = data
                 corrupt2[1] ^= 0xAA
                 try await store.cache.storeData(
@@ -233,18 +234,54 @@
                     session: URLSession(configuration: configuration),
                     host: URL(string: "https://\(server.host)")!
                 )
-                await #expect {
-                    _ = try await freshStore.install(checkpoint)
-                } throws: { error in
-                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
-                }
-                #expect(server.downloadCount(of: checkpoint.path) == 0)
-                #expect(!FileManager.default.fileExists(atPath: blob.path))
-                #expect(!Self.hasEntry(at: snapshot))
                 try await freshStore.install(checkpoint)
                 #expect(server.downloadCount(of: checkpoint.path) == 1)
                 #expect(freshStore.status(of: checkpoint) == .installed)
                 #expect(try Data(contentsOf: snapshot) == data)
+                #expect(try Data(contentsOf: blob) == data)
+            }
+        }
+
+        /// A cache that cannot make symbolic links copies the blob into the snapshot, and it keeps a blob that exists.
+        /// The entries here are regular files, as such a cache makes them.
+        /// When the copy fails verification, the store checks the blob itself:
+        /// it removes a corrupt blob, so that the installation downloads the file,
+        /// and it keeps a valid blob, so that the installation uses it without a download.
+        @Test(arguments: [true, false])
+        func rejectedCopyRemovesTheBlobOnlyWhenTheBlobIsCorrupt(blobIsCorrupt: Bool) async throws {
+            try await withTemporaryDirectory { root in
+                let truncated = data.prefix(1_000)
+                var corrupt = data
+                corrupt[0] ^= 0xFF
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+                let blob = store.blobURL(for: checkpoint)
+                let snapshot = store.fileURL(for: checkpoint)
+                try FileManager.default.createDirectory(
+                    at: blob.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try FileManager.default.createDirectory(
+                    at: snapshot.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                // A corrupt blob has a copy of itself. A valid blob has a copy that was damaged later.
+                try (blobIsCorrupt ? truncated : data).write(to: blob)
+                try (blobIsCorrupt ? truncated : corrupt).write(to: snapshot)
+                let before = try #require(InworldAssetStore.fileIdentity(blob))
+
+                try await store.install(checkpoint)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
+                #expect(try Data(contentsOf: blob) == data)
+                if blobIsCorrupt {
+                    #expect(server.downloadCount(of: checkpoint.path) == 1)
+                    #expect(InworldAssetStore.fileIdentity(blob) != before)
+                } else {
+                    #expect(server.requests.count { $0.method == "GET" } == 0)
+                    #expect(InworldAssetStore.fileIdentity(blob) == before)
+                }
             }
         }
 

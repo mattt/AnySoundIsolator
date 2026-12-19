@@ -342,34 +342,7 @@
             let identity: FileIdentity
             let mismatch: String?
             do {
-                (identity, mismatch) = try Self.withOpenRegularFile(at: file) { descriptor, identity in
-                    guard identity.size == checkpoint.size else {
-                        return (identity, "expected \(checkpoint.size) bytes, received \(identity.size) bytes.")
-                    }
-                    afterFirstCheck?()
-                    var hasher = SHA256()
-                    let byteCount = try Self.readBounded(
-                        descriptor: descriptor,
-                        expectedSize: checkpoint.size,
-                        chunkSize: 1 << 20,
-                        url: file
-                    ) { hasher.update(bufferPointer: $0) }
-                    // The identity comes from the open file that is hashed, before and after the digest,
-                    // and the location must still name that file afterward.
-                    guard byteCount == checkpoint.size,
-                        Self.fileIdentity(descriptor: descriptor) == identity,
-                        Self.fileIdentity(file) == identity
-                    else {
-                        throw SoundIsolationError.assetVerificationFailed(
-                            "The model file \(checkpoint.path) changed while it was verified."
-                        )
-                    }
-                    let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                    guard digest == checkpoint.sha256 else {
-                        return (identity, "expected SHA-256 \(checkpoint.sha256), received \(digest).")
-                    }
-                    return (identity, nil)
-                }
+                (identity, mismatch) = try Self.check(file, against: checkpoint, afterFirstCheck: afterFirstCheck)
             } catch let error as POSIXError where error.code == .ENOENT {
                 throw SoundIsolationError.assetVerificationFailed(
                     "The model file \(checkpoint.path) is not in the cache at the pinned revision."
@@ -377,7 +350,7 @@
             }
             if let mismatch {
                 beforeDiscard?()
-                discard(checkpoint, rejected: identity)
+                try discard(checkpoint, rejected: identity)
                 return mismatch
             }
             try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
@@ -388,6 +361,49 @@
             )
             try JSONEncoder().encode(record).write(to: markerURL(for: checkpoint), options: .atomic)
             return nil
+        }
+
+        /// Compares the size and the SHA-256 digest of a regular file with those of a checkpoint.
+        ///
+        /// The identity comes from the open file that is hashed, before and after the digest,
+        /// and the location must still name that file afterward.
+        ///
+        /// - Returns: The identity of the file that was read, and the reason for a confirmed mismatch,
+        ///   or `nil` for the reason when the file is valid.
+        /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)`` when the file is not regular
+        ///   or changes during the check, a `POSIXError` when it cannot be opened or read,
+        ///   or `CancellationError`.
+        private static func check(
+            _ file: URL,
+            against checkpoint: InworldCheckpoint,
+            afterFirstCheck: (@Sendable () -> Void)? = nil
+        ) throws -> (identity: FileIdentity, mismatch: String?) {
+            try withOpenRegularFile(at: file) { descriptor, identity in
+                guard identity.size == checkpoint.size else {
+                    return (identity, "expected \(checkpoint.size) bytes, received \(identity.size) bytes.")
+                }
+                afterFirstCheck?()
+                var hasher = SHA256()
+                let byteCount = try readBounded(
+                    descriptor: descriptor,
+                    expectedSize: checkpoint.size,
+                    chunkSize: 1 << 20,
+                    url: file
+                ) { hasher.update(bufferPointer: $0) }
+                guard byteCount == checkpoint.size,
+                    fileIdentity(descriptor: descriptor) == identity,
+                    fileIdentity(file) == identity
+                else {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The model file \(checkpoint.path) changed while it was verified."
+                    )
+                }
+                let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                guard digest == checkpoint.sha256 else {
+                    return (identity, "expected SHA-256 \(checkpoint.sha256), received \(digest).")
+                }
+                return (identity, nil)
+            }
         }
 
         /// The location of the checkpoint's blob in the cache, which has the name of its SHA-256 digest.
@@ -409,11 +425,22 @@
         /// the next installation then makes the entry again.
         ///
         /// The entry can link to the blob of another file, which is good where it belongs.
-        /// So the blob is removed only when it is `blobs/<sha256>`, the checkpoint's own.
+        /// So the only blob that the store removes is `blobs/<sha256>`, the checkpoint's own.
+        /// When the entry links to that blob, the blob is the file that failed.
+        /// Otherwise the entry is a file of its own or a link to another blob.
+        /// The cache makes such a copy when it cannot make a symbolic link, and it keeps a blob that exists,
+        /// so a corrupt blob would come back as a copy in each installation.
+        /// The store then checks the blob itself, under the same lock,
+        /// and removes it only for a confirmed mismatch, when it is still the file that was read.
+        /// A valid blob stays, and the next download links or copies it without a request.
         /// AnySpeechRecognizer and AnySpeechSynthesizer remove without the lock.
-        private func discard(_ checkpoint: InworldCheckpoint, rejected: FileIdentity) {
+        ///
+        /// - Throws: `CancellationError` when the task is cancelled during the check of the blob.
+        ///   Nothing is removed then.
+        private func discard(_ checkpoint: InworldCheckpoint, rejected: FileIdentity) throws {
             let entry = fileURL(for: checkpoint)
-            guard let lock = Self.tryAcquireCacheLock(for: blobURL(for: checkpoint), in: cache) else { return }
+            let blob = blobURL(for: checkpoint)
+            guard let lock = Self.tryAcquireCacheLock(for: blob, in: cache) else { return }
             defer {
                 flock(lock, LOCK_UN)
                 close(lock)
@@ -423,6 +450,17 @@
             let blobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model).resolvingSymlinksInPath()
             if target.deletingLastPathComponent().path == blobs.path, target.lastPathComponent == checkpoint.sha256 {
                 try? FileManager.default.removeItem(at: target)
+            } else {
+                do {
+                    let (identity, mismatch) = try Self.check(blob, against: checkpoint)
+                    if mismatch != nil, Self.fileIdentity(blob) == identity {
+                        try? FileManager.default.removeItem(at: blob)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // The blob is absent, or its check could not finish. It stays as it is.
+                }
             }
             try? FileManager.default.removeItem(at: entry)
         }
