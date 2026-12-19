@@ -130,9 +130,11 @@ enum TestAudio {
         } when: {
             Machine.systemUnitCanDiffer
         } matching: { issue in
-            guard case SoundIsolationError.backendFailure(let underlying)? = issue.error else { return false }
-            let error = underlying as NSError
-            return error.domain == NSOSStatusErrorDomain && error.code == Int(kAudioUnitErr_FailedInitialization)
+            guard let error = issue.error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let nsError = underlying as NSError
+            return nsError.domain == NSOSStatusErrorDomain && nsError.code == Int(kAudioUnitErr_FailedInitialization)
         }
     }
 

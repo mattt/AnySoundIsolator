@@ -50,8 +50,10 @@
                 await #expect {
                     try await request.downloadAndInstall()
                 } throws: { error in
-                    guard case SoundIsolationError.assetVerificationFailed(let message) = error else { return false }
-                    return message.contains(InworldFixture.path)
+                    guard let error = error as? SoundIsolationError, error.kind == .assetVerificationFailed else {
+                        return false
+                    }
+                    return error.message.contains(InworldFixture.path)
                 }
                 #expect(model.availability == .unavailable(.assetsNotInstalled))
                 #expect(!FileManager.default.fileExists(atPath: store.fileURL(for: checkpoint).path))
@@ -165,8 +167,7 @@
                 await #expect {
                     try await store.install(checkpoint)
                 } throws: { error in
-                    guard case SoundIsolationError.assetVerificationFailed = error else { return false }
-                    return true
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
                 }
                 #expect(server.requests.count == requests)
                 #expect(store.status(of: checkpoint) == .missing)
@@ -199,8 +200,7 @@
                 await #expect {
                     _ = try await isolator.isolate(buffer)
                 } throws: { error in
-                    if case SoundIsolationError.missingAssets = error { return true }
-                    return false
+                    (error as? SoundIsolationError)?.kind == .assetsUnavailable
                 }
                 #expect(server.requests.isEmpty)
             }
@@ -213,15 +213,13 @@
             await #expect {
                 _ = try await model.assetInstallationRequest()
             } throws: { error in
-                if case SoundIsolationError.missingAssets = error { return true }
-                return false
+                (error as? SoundIsolationError)?.kind == .assetsUnavailable
             }
             let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
             await #expect {
                 _ = try await model.makeExecutor(for: request)
             } throws: { error in
-                if case SoundIsolationError.missingAssets = error { return true }
-                return false
+                (error as? SoundIsolationError)?.kind == .assetsUnavailable
             }
         }
 
@@ -239,8 +237,10 @@
                 await #expect {
                     _ = try await model.makeExecutor(for: request)
                 } throws: { error in
-                    guard case SoundIsolationError.missingAssets(let message) = error else { return false }
-                    return message.contains("not a file URL")
+                    guard let error = error as? SoundIsolationError, error.kind == .assetsUnavailable else {
+                        return false
+                    }
+                    return error.message.contains("not a file URL")
                 }
             }
         }
@@ -257,8 +257,8 @@
             await #expect {
                 _ = try await model.makeExecutor(for: request)
             } throws: { error in
-                guard case SoundIsolationError.unsupportedConfiguration(let message) = error else { return false }
-                return message.contains("music")
+                guard let error = error as? SoundIsolationError, error.kind == .unsupportedSound else { return false }
+                return error.message.contains("music")
             }
         }
 

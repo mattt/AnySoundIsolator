@@ -96,7 +96,7 @@ final class SoundIsolationUnit {
             for scope in [kAudioUnitScope_Input, kAudioUnitScope_Output] {
                 let status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, scope, 0, &stream, streamSize)
                 guard status == noErr else {
-                    throw SoundIsolationError.unsupportedConfiguration(
+                    throw SoundIsolationError.unsupportedAudioFormat(
                         "The sound isolation audio unit does not accept \(channelCount) channels "
                             + "at \(sampleRate) Hz (stream format, status \(status))."
                     )
@@ -176,8 +176,9 @@ final class SoundIsolationUnit {
     /// so a second call does not help, and the method makes one.
     /// The cause is unknown.
     ///
-    /// - Throws: ``SoundIsolationError/unsupportedConfiguration(_:)`` when the unit refuses the format,
-    ///   or ``SoundIsolationError/backendFailure(underlying:)`` with the status
+    /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unsupportedAudioFormat``
+    ///   when the unit refuses the format,
+    ///   or ``SoundIsolationError/Kind/backendFailure`` with the status
     ///   when the unit fails to start for a format that it accepts.
     static func start(sampleRate: Double, channelCount: Int, _ initialize: () -> OSStatus) throws {
         let status = initialize()
@@ -185,7 +186,7 @@ final class SoundIsolationUnit {
         // The messages name the step and the status,
         // so that a refused format and a unit that failed to start are different in a report.
         guard status == kAudioUnitErr_FailedInitialization else {
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedAudioFormat(
                 "The sound isolation audio unit does not accept \(channelCount) channels "
                     + "at \(sampleRate) Hz (initialization, status \(status))."
             )

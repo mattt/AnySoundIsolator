@@ -126,7 +126,7 @@ import Testing
     @Test func engineThatTakesEveryChannelGetsOneExecutor() async throws {
         let channels = (1 ... 2).map { TestAudio.voice(seconds: 0.5, seed: UInt64($0)) }
         // The channel policy does not apply to an engine that takes all of the channels.
-        for policy in IsolationOptions.ChannelPolicy.allCases {
+        for policy in [IsolationOptions.ChannelPolicy.downmix, .perChannel] {
             let executors = Counter()
             let isolator = SoundIsolator(model: StandInModel(channelCount: nil, executors: executors))
             let audio = try await isolator.isolate(
@@ -248,8 +248,8 @@ import Testing
         await #expect {
             _ = try await isolator.isolate(try TestAudio.buffer([input]))
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-            return true
+            guard let error = error as? SoundIsolationError else { return false }
+            return error.kind == .unsupportedSound && error.context.debugDescription.contains("music")
         }
     }
 
@@ -263,8 +263,7 @@ import Testing
         await #expect {
             _ = try await isolator.isolate(try TestAudio.buffer(stereo))
         } throws: { error in
-            guard case SoundIsolationError.invalidResult = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidResult
         }
     }
 
@@ -306,16 +305,15 @@ import Testing
         await #expect {
             _ = try await isolator.isolate(try TestAudio.buffer([input]))
         } throws: { error in
-            guard case SoundIsolationError.backendFailure(let underlying) = error else { return false }
-            return underlying is EngineFailure
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure else { return false }
+            return error.underlyingError is EngineFailure && error.context.underlyingError is EngineFailure
         }
 
-        let missing = SoundIsolator(model: StandInModel(failure: SoundIsolationError.missingAssets("None.")))
+        let missing = SoundIsolator(model: StandInModel(failure: SoundIsolationError.assetsUnavailable("None.")))
         await #expect {
             _ = try await missing.isolate(try TestAudio.buffer([input]))
         } throws: { error in
-            guard case SoundIsolationError.missingAssets = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .assetsUnavailable
         }
     }
 
@@ -343,8 +341,7 @@ import Testing
         await #expect {
             _ = try await TestAudio.collect(isolator.streamIsolation(of: Buffers(buffers)))
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
     }
 
@@ -449,8 +446,8 @@ import Testing
         await #expect {
             _ = try await iterator.next()
         } throws: { error in
-            guard case SoundIsolationError.backendFailure(let underlying) = error else { return false }
-            return underlying is EngineFailure
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure else { return false }
+            return error.underlyingError is EngineFailure
         }
         #expect(try await iterator.next() == nil)
         // The engine was not called again with the audio that failed or with new audio.
@@ -504,6 +501,25 @@ import Testing
         )
         #expect(whole.timeRange.start == CMTime(value: 48_001, timescale: 48_000))
         #expect(whole.timeRange.duration == CMTime(value: 3, timescale: 48_000))
+    }
+
+    @Test func errorContextCarriesDebugDescriptionAndUnderlyingError() {
+        struct Cause: LocalizedError {
+            var errorDescription: String? { "disk full" }
+        }
+        let error = SoundIsolationError.backendFailure(underlying: Cause())
+        #expect(error.kind == .backendFailure)
+        #expect(error.context.debugDescription == "Sound isolation failed: disk full")
+        #expect(error.errorDescription == error.context.debugDescription)
+        #expect(error.underlyingError is Cause)
+
+        let constructed = SoundIsolationError(
+            kind: .unsupportedOutput,
+            context: .init(debugDescription: "Bad extension.")
+        )
+        #expect(constructed.kind == .unsupportedOutput)
+        #expect(constructed.message == "Bad extension.")
+        #expect(constructed.underlyingError == nil)
     }
 
     @Test func assetRequestRunsOnlyWhenAsked() async throws {

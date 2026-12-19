@@ -24,7 +24,7 @@ final class StreamResampler {
         inputFormat = try PCM.floatFormat(sampleRate: inputRate, channelCount: channelCount)
         outputFormat = try PCM.floatFormat(sampleRate: outputRate, channelCount: channelCount)
         guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedAudioFormat(
                 "Audio at \(inputRate) Hz cannot be resampled to \(outputRate) Hz."
             )
         }

@@ -144,7 +144,7 @@ public struct SoundIsolator: Sendable {
             + (backgroundLocation.map { [$0] } ?? [])
         for (index, location) in locations.enumerated() {
             guard !locations[..<index].contains(where: { AudioFile.isSameFile($0, location) }) else {
-                throw SoundIsolationError.unsupportedConfiguration(
+                throw SoundIsolationError.unsupportedOutput(
                     "The source, the destination, and the background must be different files."
                 )
             }

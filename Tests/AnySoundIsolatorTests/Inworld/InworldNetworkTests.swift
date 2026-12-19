@@ -160,7 +160,7 @@
                 let left = TestAudio.voice(seconds: seconds, sampleRate: 44_100, seed: 1)
                 let right = TestAudio.voice(seconds: seconds, sampleRate: 44_100, seed: 2)
                 let buffer = try TestAudio.buffer([left, right], sampleRate: 44_100)
-                for policy in IsolationOptions.ChannelPolicy.allCases {
+                for policy in [IsolationOptions.ChannelPolicy.downmix, .perChannel] {
                     let audio = try await isolator.isolate(buffer, options: IsolationOptions(channelPolicy: policy))
                     let channels = TestAudio.channels(audio.buffer)
                     #expect(audio.buffer.format.sampleRate == 44_100)
@@ -324,8 +324,7 @@
                 await #expect {
                     _ = try await InworldRuntime.shared(contentsOf: url, load: load)
                 } throws: { error in
-                    guard case SoundIsolationError.assetVerificationFailed = error else { return false }
-                    return true
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
                 }
             }
         }
@@ -370,8 +369,7 @@
                 await #expect {
                     _ = try await isolator.isolate(buffer)
                 } throws: { error in
-                    if case SoundIsolationError.invalidAudio = error { return true }
-                    return false
+                    (error as? SoundIsolationError)?.kind == .invalidAudio
                 }
             }
         }
@@ -397,8 +395,10 @@
                 await #expect {
                     _ = try await isolator.isolate(buffer)
                 } throws: { error in
-                    guard case SoundIsolationError.unsupportedConfiguration(let message) = error else { return false }
-                    return message.contains(name)
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return error.message.contains(name)
                 }
             }
         }
@@ -412,8 +412,7 @@
                 await #expect {
                     _ = try await isolator.isolate(buffer)
                 } throws: { error in
-                    if case SoundIsolationError.unsupportedConfiguration = error { return true }
-                    return false
+                    (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
                 }
             }
         }

@@ -40,8 +40,7 @@ import Testing
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: directory.appending(path: "voice.wav"))
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["source.\(type)"])
     }
@@ -172,8 +171,7 @@ import Testing
         await #expect {
             try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: source)
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .unsupportedOutput
         }
         #expect(try await TestAudio.read(source) == [samples])
     }
@@ -197,15 +195,13 @@ import Testing
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: directory.appending(path: "voice.mp3"))
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .unsupportedOutput
         }
         await #expect {
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: directory.appending(path: "missing.wav"), to: voice)
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         #expect(try Self.names(in: directory) == ["source.wav"])
     }
@@ -225,9 +221,8 @@ import Testing
         return (directory, source, Data("Notes that the isolator must keep.".utf8))
     }
 
-    private static func isUnsupportedConfiguration(_ error: any Error) -> Bool {
-        guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-        return true
+    private static func isUnsupportedOutput(_ error: any Error) -> Bool {
+        (error as? SoundIsolationError)?.kind == .unsupportedOutput
     }
 
     @Test func refusedOutputKeepsAnExistingFile() async throws {
@@ -253,7 +248,7 @@ import Testing
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: directory.appending(path: "voice.mp3"), background: background)
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         #expect(try Data(contentsOf: background) == text)
         #expect(try Self.names(in: directory) == ["background.wav", "source.wav"])
@@ -265,7 +260,7 @@ import Testing
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: voice, background: directory.appending(path: "background.txt"))
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         #expect(try Data(contentsOf: voice) == text)
     }
@@ -283,14 +278,14 @@ import Testing
         await #expect {
             try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: output)
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         // A directory is kept as a background also, and the output is not started.
         await #expect {
             try await SoundIsolator(model: StandInModel())
                 .isolate(contentsOf: source, to: background, background: output)
         } throws: {
-            Self.isUnsupportedConfiguration($0)
+            Self.isUnsupportedOutput($0)
         }
         #expect(try Data(contentsOf: kept) == text)
         #expect(try Self.names(in: directory) == [name, "source.wav"])
@@ -317,8 +312,7 @@ import Testing
             try await SoundIsolator(model: model)
                 .isolate(contentsOf: source, to: voice, background: background, progress: progress)
         } throws: { error in
-            guard case SoundIsolationError.backendFailure = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .backendFailure
         }
         #expect(progress.completedUnitCount > 0)
         #expect(temporaryFiles.withLock { $0.count } == 2)
@@ -382,8 +376,7 @@ import Testing
         await #expect {
             try await SoundIsolator(model: model).isolate(contentsOf: source, to: voice, background: background)
         } throws: { error in
-            guard case SoundIsolationError.backendFailure = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .backendFailure
         }
         #expect(try Self.names(in: directory) == ["background.wav", "source.wav", "voice.wav"])
         #expect(try Self.names(in: voice).isEmpty)
@@ -404,13 +397,13 @@ import Testing
             await #expect {
                 try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: link)
             } throws: {
-                Self.isUnsupportedConfiguration($0)
+                Self.isUnsupportedOutput($0)
             }
             await #expect {
                 try await SoundIsolator(model: StandInModel())
                     .isolate(contentsOf: source, to: directory.appending(path: "voice.wav"), background: link)
             } throws: {
-                Self.isUnsupportedConfiguration($0)
+                Self.isUnsupportedOutput($0)
             }
         }
         #expect(try Data(contentsOf: source) == original)
@@ -438,7 +431,7 @@ import Testing
                     try await SoundIsolator(model: StandInModel())
                         .isolate(contentsOf: source, to: voice, background: background)
                 } throws: {
-                    Self.isUnsupportedConfiguration($0)
+                    Self.isUnsupportedOutput($0)
                 }
                 #expect(try Self.names(in: directory) == ["source.wav"])
             } else {
@@ -463,8 +456,7 @@ import Testing
         await #expect {
             _ = try await failed.next()
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         try FileManager.default.copyItem(at: source, to: missing)
         #expect(try await failed.next() == nil)

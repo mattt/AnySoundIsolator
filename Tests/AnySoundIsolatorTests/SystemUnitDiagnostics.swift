@@ -76,7 +76,7 @@ struct SystemUnitDiagnostics {
             "the tests \(Machine.systemUnitCanDiffer ? "accept" : "do not accept") different samples on this machine"
         )
 
-        for quality in Quality.allCases {
+        for quality in [Quality.high, .standard] {
             // The different outputs of this quality, in the order in which they appeared.
             var outputs: [[Float]] = []
             func name(_ output: [Float]) -> String {

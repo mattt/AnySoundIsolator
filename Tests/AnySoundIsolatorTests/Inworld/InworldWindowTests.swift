@@ -160,8 +160,7 @@
                 #expect("Change \(index) is refused.") {
                     try configuration.validate()
                 } throws: { error in
-                    guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-                    return true
+                    (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
                 }
             }
         }

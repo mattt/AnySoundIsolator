@@ -38,7 +38,7 @@
                     zip(actual, shape).allSatisfy({ size, expected in size > 0 && (expected ?? size) == size })
                 else {
                     let expected = shape.map { $0.map(String.init) ?? "any" }.joined(separator: ", ")
-                    throw SoundIsolationError.unsupportedConfiguration(
+                    throw SoundIsolationError.unsupportedCheckpoint(
                         "The Inworld checkpoint is not supported: "
                             + "the weight \(name) has the shape \(actual), not [\(expected)]."
                     )

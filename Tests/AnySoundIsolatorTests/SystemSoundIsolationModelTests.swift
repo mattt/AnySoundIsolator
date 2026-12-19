@@ -14,6 +14,7 @@ import Testing
 @Suite(.enabled(if: SystemSoundIsolationModel().isAvailable), .knownStartFailure)
 struct SystemSoundIsolationModelTests {
     typealias Quality = SystemSoundIsolationModel.Quality
+    static let qualities: [Quality] = [.high, .standard]
 
     /// The isolator checks the sound before it asks for an executor.
     /// A direct request for another sound is refused too, and not answered with a voice executor.
@@ -26,12 +27,12 @@ struct SystemSoundIsolationModelTests {
         await #expect {
             _ = try await SystemSoundIsolationModel().makeExecutor(for: request)
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration(let message) = error else { return false }
-            return message.contains("music")
+            guard let error = error as? SoundIsolationError, error.kind == .unsupportedSound else { return false }
+            return error.message.contains("music")
         }
     }
 
-    @Test(arguments: Quality.allCases, [8_000.0, 16_000.0, 44_100.0, 48_000.0, 96_000.0])
+    @Test(arguments: qualities, [8_000.0, 16_000.0, 44_100.0, 48_000.0, 96_000.0])
     func monoOutputIsOnTheInputTimeline(quality: Quality, sampleRate: Double) async throws {
         let input = TestAudio.voice(seconds: 3, sampleRate: sampleRate)
         let isolator = SoundIsolator(model: SystemSoundIsolationModel(quality: quality))
@@ -55,7 +56,7 @@ struct SystemSoundIsolationModelTests {
     /// Here the sound that the unit removed must be at least half as loud as the noise.
     /// On an Apple M4 Max it is 2 to 3 times as loud, because the unit also changes the synthetic voice.
     /// This is not a check of how the output sounds.
-    @Test(arguments: Quality.allCases)
+    @Test(arguments: qualities)
     func voiceWithNoiseIsChanged(quality: Quality) async throws {
         let voice = TestAudio.voice(seconds: 4)
         let noise = TestAudio.noise(count: voice.count, amplitude: 0.05)
@@ -71,7 +72,7 @@ struct SystemSoundIsolationModelTests {
         #expect(TestAudio.level(isolated) > 0.1 * TestAudio.level(input))
     }
 
-    @Test(arguments: Quality.allCases)
+    @Test(arguments: qualities)
     func stereoOutputIsOnTheInputTimeline(quality: Quality) async throws {
         let input = [TestAudio.voice(seconds: 3, seed: 1), TestAudio.voice(seconds: 3, seed: 2)]
         let isolator = SoundIsolator(model: SystemSoundIsolationModel(quality: quality))
@@ -91,7 +92,7 @@ struct SystemSoundIsolationModelTests {
 
     /// With its mix set to the unprocessed input, the unit returns the input itself, late.
     /// After the isolator removes the delay that the unit reports, the output is the input exactly.
-    @Test(arguments: Quality.allCases, [1, 2])
+    @Test(arguments: qualities, [1, 2])
     func reportedDelayIsRemovedExactly(quality: Quality, channelCount: Int) async throws {
         let input = (1 ... channelCount).map { TestAudio.voice(seconds: 1, seed: UInt64($0)) }
         let isolator = SoundIsolator(model: UnprocessedModel(quality: quality))
@@ -114,7 +115,9 @@ struct SystemSoundIsolationModelTests {
                 return kAudioUnitErr_FailedInitialization
             }
         } throws: { error in
-            guard case SoundIsolationError.backendFailure(let underlying) = error else { return false }
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
             let status = underlying as NSError
             return status.domain == NSOSStatusErrorDomain
                 && status.code == Int(kAudioUnitErr_FailedInitialization)
@@ -129,8 +132,7 @@ struct SystemSoundIsolationModelTests {
                 return kAudioUnitErr_FormatNotSupported
             }
         } throws: { error in
-            guard case SoundIsolationError.unsupportedConfiguration = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
         }
         #expect(calls == 1)
 
@@ -153,8 +155,7 @@ struct SystemSoundIsolationModelTests {
         await #expect {
             _ = try await executor.process(AudioSamples(channels: [voice, voice]))
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
 
         // `channels` can change after the initializer checked the lengths.
@@ -166,8 +167,7 @@ struct SystemSoundIsolationModelTests {
         await #expect {
             _ = try await stereo.process(unequal)
         } throws: { error in
-            guard case SoundIsolationError.invalidAudio = error else { return false }
-            return true
+            (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         // A refused input does not reach the unit, so the executor still works.
         let output = try await stereo.process(AudioSamples(channels: [voice, voice]))
@@ -225,7 +225,7 @@ struct SystemSoundIsolationModelTests {
 
     /// Live audio and one buffer give the same samples, whatever the buffer size,
     /// where the system's audio unit is repeatable. See `TestAudio.expectSameRender`.
-    @Test(arguments: Quality.allCases, [480, 1_024, 7_001])
+    @Test(arguments: qualities, [480, 1_024, 7_001])
     func streamGivesTheSameOutputAsOneBuffer(quality: Quality, bufferSize: Int) async throws {
         let input = TestAudio.voice(seconds: 2)
         let isolator = SoundIsolator(model: SystemSoundIsolationModel(quality: quality))
@@ -298,7 +298,7 @@ struct SystemSoundIsolationModelTests {
     ///
     /// Each comparison is of two renders, so `TestAudio.expectSameRender` applies:
     /// on a machine where the unit differs for a cause that is not the stack, a difference does not fail.
-    @Test(arguments: Quality.allCases)
+    @Test(arguments: qualities)
     func outputDoesNotDependOnTheCallersStack(quality: Quality) async throws {
         let expected = try Self.render(stackLoweredBy: 0, quality: quality).channels
         for byteCount in stride(from: 16, through: 128, by: 16) {

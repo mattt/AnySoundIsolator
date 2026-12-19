@@ -101,7 +101,7 @@ actor IsolationPipeline {
         // Check the format before a model or a conversion reads it.
         _ = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
         guard model.supportedSounds.contains(sound) else {
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedSound(
                 "The model cannot isolate the sound \"\(sound.rawValue)\"."
             )
         }

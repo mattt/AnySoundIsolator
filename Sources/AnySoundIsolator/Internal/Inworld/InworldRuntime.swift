@@ -99,7 +99,7 @@
         convenience init(contentsOf url: URL) throws {
             let (arrays, metadata) = try loadArraysAndMetadata(url: url)
             guard let json = metadata["config"] else {
-                throw SoundIsolationError.unsupportedConfiguration(
+                throw SoundIsolationError.unsupportedCheckpoint(
                     "\(url.lastPathComponent) is not an Inworld checkpoint: its metadata has no configuration."
                 )
             }
@@ -107,7 +107,7 @@
             do {
                 configuration = try JSONDecoder().decode(InworldConfiguration.self, from: Data(json.utf8))
             } catch {
-                throw SoundIsolationError.unsupportedConfiguration(
+                throw SoundIsolationError.unsupportedCheckpoint(
                     "The configuration in \(url.lastPathComponent) cannot be read: \(error.localizedDescription)"
                 )
             }

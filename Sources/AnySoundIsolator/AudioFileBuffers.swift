@@ -186,14 +186,14 @@ enum AudioFile {
     /// so output through a link replaces the file that the link names and keeps the link.
     static func destination(_ url: URL) throws -> URL {
         guard url.isFileURL, writableExtensions.contains(url.pathExtension.lowercased()) else {
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
         let location = url.resolvingSymlinksInPath().standardizedFileURL
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: location.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) is a directory."
             )
         }
@@ -262,7 +262,7 @@ enum AudioFile {
         case "m4a":
             settings[AVFormatIDKey] = kAudioFormatMPEG4AAC
         default:
-            throw SoundIsolationError.unsupportedConfiguration(
+            throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }

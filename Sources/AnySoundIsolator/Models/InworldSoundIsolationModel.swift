@@ -69,7 +69,20 @@
     /// and one window needs more memory than iOS gives to most apps.
     public struct InworldSoundIsolationModel: SoundIsolationModel {
         /// The source of the checkpoint file.
-        public enum Assets: Sendable, Hashable {
+        ///
+        /// More asset sources can be added in future minor releases, so construct values with the static factories.
+        public struct Assets: Sendable, Hashable {
+            enum Storage: Sendable, Hashable {
+                case builtIn
+                case file(URL)
+            }
+
+            let storage: Storage
+
+            private init(_ storage: Storage) {
+                self.storage = storage
+            }
+
             /// The pinned checkpoint, which an ``AssetInstallationRequest`` downloads from Hugging Face
             /// into the Hugging Face cache and verifies.
             ///
@@ -77,25 +90,36 @@
             /// the `HF_HUB_CACHE` or `HF_HOME` environment variable names.
             /// In a sandboxed app, it is `Application Support/AnySoundIsolator/HuggingFace/hub`
             /// in the app's container, which the package excludes from backups.
-            case builtIn
+            public static let builtIn = Assets(.builtIn)
 
             /// A copy of `denoiser.safetensors` that the app supplies.
             ///
             /// The model uses the file as it is, and neither downloads it nor verifies its digest.
-            case file(URL)
+            public static func file(_ url: URL) -> Assets {
+                Assets(.file(url.isFileURL ? url.standardizedFileURL : url))
+            }
         }
 
         /// A reason for which the model is unavailable.
-        public enum UnavailableReason: Sendable, Hashable {
+        ///
+        /// More reasons can be added in future minor releases, so compare values rather than switching exhaustively.
+        public struct UnavailableReason: Sendable, Hashable, CustomStringConvertible {
+            /// A description of the reason.
+            public let description: String
+
+            private init(_ description: String) {
+                self.description = description
+            }
+
             /// The checkpoint file is not installed.
             /// Install it with ``InworldSoundIsolationModel/assetInstallationRequest()``.
-            case assetsNotInstalled
+            public static let assetsNotInstalled = UnavailableReason("assetsNotInstalled")
 
             /// An installation of the checkpoint file is running.
-            case assetsInstalling
+            public static let assetsInstalling = UnavailableReason("assetsInstalling")
 
             /// The device is not a Mac or an iOS device with Apple silicon, which MLX needs.
-            case unsupportedHardware
+            public static let unsupportedHardware = UnavailableReason("unsupportedHardware")
         }
 
         /// The source of the checkpoint file.
@@ -113,11 +137,7 @@
 
         /// Creates a model with a specific checkpoint and store, for tests.
         init(assets: Assets = .builtIn, checkpoint: InworldCheckpoint, store: InworldAssetStore) {
-            if case .file(let url) = assets {
-                self.assets = .file(url.standardizedFileURL)
-            } else {
-                self.assets = assets
-            }
+            self.assets = assets
             self.checkpoint = checkpoint
             self.store = store
         }
@@ -137,7 +157,7 @@
 
         /// The location of the checkpoint file, whether or not the file is there.
         var file: URL {
-            switch assets {
+            switch assets.storage {
             case .builtIn: store.fileURL(for: checkpoint)
             case .file(let url): url
             }
@@ -161,7 +181,7 @@
         /// A location for ``Assets/file(_:)`` that is not a file URL reads as not installed.
         public var availability: Availability<UnavailableReason> {
             #if arch(arm64)
-                switch assets {
+                switch assets.storage {
                 case .builtIn:
                     if store.isInstalling(checkpoint) { return .unavailable(.assetsInstalling) }
                     return store.status(of: checkpoint) == .installed ? .available : .unavailable(.assetsNotInstalled)
@@ -182,19 +202,20 @@
         /// A file that is already in the Hugging Face cache is verified and not downloaded again.
         /// Requests that run at the same time share one download.
         ///
-        /// - Throws: ``SoundIsolationError/unavailableModel(_:)`` when the device cannot run the model,
-        ///   or ``SoundIsolationError/missingAssets(_:)`` when the file that the app supplies is absent.
+        /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unavailableModel``
+        ///   when the device cannot run the model,
+        ///   or ``SoundIsolationError/Kind/assetsUnavailable`` when the file that the app supplies is absent.
         public func assetInstallationRequest() async throws -> AssetInstallationRequest? {
             switch availability {
             case .available:
                 return nil
-            case .unavailable(.unsupportedHardware):
+            case .unavailable(let reason) where reason == .unsupportedHardware:
                 throw SoundIsolationError.unavailableModel("The Inworld model needs Apple silicon.")
-            case .unavailable(.assetsNotInstalled), .unavailable(.assetsInstalling):
+            case .unavailable:
                 break
             }
-            guard case .builtIn = assets else {
-                throw SoundIsolationError.missingAssets(missingFileDescription)
+            guard case .builtIn = assets.storage else {
+                throw SoundIsolationError.assetsUnavailable(missingFileDescription)
             }
             let checkpoint = checkpoint
             let store = store
@@ -212,24 +233,25 @@
         /// It never downloads.
         ///
         /// - Parameter request: The sound to isolate and the format of the input.
-        /// - Throws: ``SoundIsolationError/missingAssets(_:)`` when the checkpoint file is not installed,
-        ///   ``SoundIsolationError/unavailableModel(_:)`` when the device cannot run the model,
-        ///   or ``SoundIsolationError/unsupportedConfiguration(_:)`` when the model does not isolate the sound
-        ///   or the file is not the offline checkpoint.
+        /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/assetsUnavailable``
+        ///   when the checkpoint file is not installed, ``SoundIsolationError/Kind/unavailableModel``
+        ///   when the device cannot run the model, ``SoundIsolationError/Kind/unsupportedSound``
+        ///   when the model does not isolate the sound, or ``SoundIsolationError/Kind/unsupportedCheckpoint``
+        ///   when the file is not the offline checkpoint.
         public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
             // The isolator checks the sound before it asks; a direct caller may not.
             guard supportedSounds.contains(request.sound) else {
-                throw SoundIsolationError.unsupportedConfiguration(
+                throw SoundIsolationError.unsupportedSound(
                     "The model cannot isolate the sound \"\(request.sound.rawValue)\"."
                 )
             }
             switch availability {
             case .available:
                 break
-            case .unavailable(.unsupportedHardware):
+            case .unavailable(let reason) where reason == .unsupportedHardware:
                 throw SoundIsolationError.unavailableModel("The Inworld model needs Apple silicon.")
-            case .unavailable(.assetsNotInstalled), .unavailable(.assetsInstalling):
-                throw SoundIsolationError.missingAssets(
+            case .unavailable:
+                throw SoundIsolationError.assetsUnavailable(
                     assets == .builtIn
                         ? "The Inworld checkpoint is not installed. Install it with assetInstallationRequest()."
                         : missingFileDescription
