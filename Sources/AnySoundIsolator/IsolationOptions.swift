@@ -8,7 +8,7 @@
 /// let options = IsolationOptions(channelPolicy: .perChannel)
 /// try await isolator.isolate(contentsOf: interview, to: voices, options: options)
 /// ```
-public struct IsolationOptions: Sendable, Hashable {
+public struct IsolationOptions: Sendable, Equatable {
     /// What the isolator does when the input has more channels than the engine takes.
     ///
     /// The policy applies only when the model's executor takes one channel

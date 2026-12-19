@@ -49,7 +49,7 @@ public struct SoundIsolator: Sendable {
     }
 
     /// The engine that isolates the sound.
-    public let model: any SoundIsolationModel
+    private let model: any SoundIsolationModel
 
     /// The sound that the isolator keeps.
     public let sound: Sound
@@ -195,11 +195,11 @@ public struct SoundIsolator: Sendable {
     /// - Parameters:
     ///   - source: The location of a file that `AVAudioFile` reads.
     ///   - options: Options for this file, such as the channel policy.
-    /// - Returns: A stream that reads the file when you iterate it.
+    /// - Returns: A sendable asynchronous sequence that reads the file when you iterate it.
     public func streamIsolation(
         contentsOf source: URL,
         options: IsolationOptions = IsolationOptions()
-    ) -> IsolationStream<AudioFileBuffers> {
+    ) -> some AsyncSequence<IsolatedAudio, any Error> & Sendable {
         streamIsolation(of: AudioFileBuffers(url: source), options: options)
     }
 

@@ -2,9 +2,9 @@ import AVFoundation
 
 /// Isolated sound that arrives while the isolator reads a sequence of audio.
 ///
-/// ``SoundIsolator/streamIsolation(of:options:)`` and
-/// ``SoundIsolator/streamIsolation(contentsOf:options:)``
-/// return this type.
+/// ``SoundIsolator/streamIsolation(of:options:)`` returns this type,
+/// and ``SoundIsolator/streamIsolation(contentsOf:options:)`` returns an opaque sendable sequence
+/// backed by this stream.
 /// The stream does no work until you iterate it.
 /// Each iteration makes a new iterator of the source and a new executor.
 /// The stream reads one piece of the source only when it needs more input,
@@ -12,7 +12,8 @@ import AVFoundation
 ///
 /// What a second iteration reads, and what a slow consumer causes, depend on the source:
 ///
-/// - ``AudioFileBuffers`` reads its file from the start in each iteration,
+/// - A file stream from ``SoundIsolator/streamIsolation(contentsOf:options:)``
+///   reads its file from the start in each iteration,
 ///   and it reads a block only when the stream asks, so nothing accumulates.
 /// - An `AsyncStream` gives each element to one iteration only.
 ///   It keeps every element that is not read yet, without a limit,

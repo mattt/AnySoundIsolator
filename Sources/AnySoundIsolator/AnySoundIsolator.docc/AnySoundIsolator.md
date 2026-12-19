@@ -72,7 +72,6 @@ Only documentation built with the trait includes the model's symbols.
 ### Input
 
 - ``AudioInput``
-- ``AudioFileBuffers``
 
 ### Models
 
@@ -81,6 +80,7 @@ Only documentation built with the trait includes the model's symbols.
 ### Custom models
 
 - ``SoundIsolationModel``
+- ``SoundIsolationCapabilities``
 - ``SoundIsolationExecutor``
 - ``SoundIsolationRequest``
 - ``AudioSamples``

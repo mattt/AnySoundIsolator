@@ -74,6 +74,20 @@ import Testing
         }
         #expect(progress.totalUnitCount == 120_000)
         #expect(progress.completedUnitCount == 120_000)
+
+        // File streaming returns a sendable async sequence that can be consumed from a detached task.
+        let stream = isolator.streamIsolation(
+            contentsOf: source,
+            options: IsolationOptions(channelPolicy: .perChannel)
+        )
+        let streamedFrames = try await Task.detached {
+            var total: AVAudioFrameCount = 0
+            for try await audio in stream {
+                total += audio.buffer.frameLength
+            }
+            return total
+        }.value
+        #expect(streamedFrames == 120_000)
     }
 
     @Test(.knownStartFailure) func systemModelIsolatesAFile() async throws {

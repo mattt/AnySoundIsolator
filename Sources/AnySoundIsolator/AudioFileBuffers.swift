@@ -6,32 +6,32 @@ import AVFoundation
 /// so a long recording is never in memory all at once.
 /// Each input is deinterleaved Float32 audio at the file's sample rate and channel count.
 /// The sequence reads the types that `AVAudioFile` reads.
-public struct AudioFileBuffers: AsyncSequence, Sendable {
+struct AudioFileBuffers: AsyncSequence, Sendable {
     /// A block of the file's audio.
-    public typealias Element = AudioInput
+    typealias Element = AudioInput
 
     /// An error from reading the file, or `CancellationError`.
-    public typealias Failure = any Error
+    typealias Failure = any Error
 
     /// The location of the file.
-    public let url: URL
+    let url: URL
 
     /// The largest number of frames in one input.
-    public let blockSize: AVAudioFrameCount
+    let blockSize: AVAudioFrameCount
 
     /// Creates a sequence of a file's audio.
     ///
     /// - Parameters:
     ///   - url: The location of an audio file.
     ///   - blockSize: The largest number of frames in one input.
-    public init(url: URL, blockSize: AVAudioFrameCount = 32_768) {
+    init(url: URL, blockSize: AVAudioFrameCount = 32_768) {
         precondition(blockSize > 0, "The block size must be positive.")
         self.url = url
         self.blockSize = blockSize
     }
 
     /// Creates an iterator that opens the file and reads it from its start.
-    public func makeAsyncIterator() -> AsyncIterator {
+    func makeAsyncIterator() -> AsyncIterator {
         AsyncIterator(url: url, blockSize: blockSize)
     }
 
@@ -43,7 +43,7 @@ public struct AudioFileBuffers: AsyncSequence, Sendable {
     /// Each call to ``next(isolation:)`` reads one block, and the iterator reads no block before a call.
     /// After the end of the file or an error, the iterator closes the file,
     /// and each later call to ``next(isolation:)`` returns `nil`.
-    public struct AsyncIterator: AsyncIteratorProtocol {
+    struct AsyncIterator: AsyncIteratorProtocol {
         let url: URL
         let blockSize: AVAudioFrameCount
         private let reader: AudioFileReader
@@ -63,9 +63,9 @@ public struct AudioFileBuffers: AsyncSequence, Sendable {
         ///
         /// - Parameter actor: The actor that the caller runs on.
         /// - Returns: The next block, or `nil` at the end of the file and after an error.
-        /// - Throws: ``SoundIsolationError/invalidAudio(_:)`` when the file cannot be read
-        ///   or ends before the number of frames that it states, or `CancellationError`.
-        public mutating func next(
+        /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/invalidAudio``
+        ///   when the file cannot be read or ends before the number of frames that it states, or `CancellationError`.
+        mutating func next(
             isolation actor: isolated (any Actor)? = #isolation
         ) async throws -> AudioInput? {
             // The reader has the end state too, which the copies of an iterator share.

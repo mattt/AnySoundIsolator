@@ -13,6 +13,12 @@
 ///
 /// A model is a value that is cheap to create.
 /// Creating a model does not load weights or use the network.
+///
+/// Unlike AnyLanguageModel's `LanguageModel`, which defines separate response and streaming methods
+/// to support structured output decoding and non-streaming requests,
+/// sound isolation uses one ``SoundIsolationExecutor`` for both buffered and streaming operations.
+/// Every isolation call processes frame-aligned PCM audio in blocks and flushes remaining latency in
+/// ``SoundIsolationExecutor/finish()``, so single-buffer isolation simply feeds one block and finishes.
 public protocol SoundIsolationModel: Sendable {
     /// The reasons for which this model can be unavailable.
     associatedtype UnavailableReason
@@ -209,7 +215,7 @@ public struct SoundIsolationCapabilities: Sendable, Hashable {
 }
 
 /// The sound to isolate and the format of the audio that a stream supplies.
-public struct SoundIsolationRequest: Sendable, Hashable {
+public struct SoundIsolationRequest: Sendable, Equatable {
     /// The sound to isolate.
     public var sound: SoundIsolator.Sound
 
