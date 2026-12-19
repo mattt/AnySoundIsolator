@@ -1144,6 +1144,23 @@ import Testing
         }
     }
 
+    /// Even when source and isolated samples are each finite, a background difference (`source - isolated`)
+    /// that overflows Float32 is rejected as `.invalidResult` for both buffer and stream isolation.
+    @Test func backgroundDifferenceOverflowIsInvalidResult() async throws {
+        let extreme = try TestAudio.buffer([[Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude]])
+        let isolator = SoundIsolator(model: StandInModel(gain: -1))
+        await #expect {
+            _ = try await isolator.isolate(extreme)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidResult
+        }
+        await #expect {
+            for try await _ in isolator.streamIsolation(of: Buffers([extreme])) {}
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidResult
+        }
+    }
+
     @Test func assetRequestRunsOnlyWhenAsked() async throws {
         let count = Counter()
         let request = AssetInstallationRequest(progress: Progress(totalUnitCount: 1)) {

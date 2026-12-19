@@ -236,6 +236,15 @@ extension IsolationStream: Sendable where Source: Sendable {}
 extension IsolatedAudio {
     /// Makes buffers from samples in a deinterleaved Float32 format.
     init(_ samples: IsolatedSamples, format: AVAudioFormat) throws {
+        for (sourceChannel, isolatedChannel) in zip(samples.source.channels, samples.isolated.channels) {
+            for (sourceSample, isolatedSample) in zip(sourceChannel, isolatedChannel) {
+                guard (sourceSample - isolatedSample).isFinite else {
+                    throw SoundIsolationError.invalidResult(
+                        "The background difference between source and isolated samples overflowed."
+                    )
+                }
+            }
+        }
         self.init(
             owning: try PCM.buffer(from: samples.isolated, format: format),
             source: try PCM.buffer(from: samples.source, format: format),

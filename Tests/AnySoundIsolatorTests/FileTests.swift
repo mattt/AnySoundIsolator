@@ -761,6 +761,32 @@ import Testing
         }
     }
 
+    /// A background difference that overflows Float32 fails file isolation with `.invalidResult`
+    /// and preserves both existing destination files without leaving staged temporary files behind.
+    @Test func backgroundDifferenceOverflowPreservesExistingFiles() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.caf")
+        try TestAudio.write([[Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude]], to: source)
+
+        let voice = directory.appending(path: "voice.caf")
+        let background = directory.appending(path: "background.caf")
+        let keptVoice = Data("Existing voice.".utf8)
+        let keptBackground = Data("Existing background.".utf8)
+        try keptVoice.write(to: voice)
+        try keptBackground.write(to: background)
+
+        let isolator = SoundIsolator(model: StandInModel(gain: -1))
+        await #expect {
+            try await isolator.isolate(contentsOf: source, to: voice, background: background)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidResult
+        }
+        #expect(try Data(contentsOf: voice) == keptVoice)
+        #expect(try Data(contentsOf: background) == keptBackground)
+        #expect(try Self.names(in: directory) == ["background.caf", "source.caf", "voice.caf"])
+    }
+
     /// Reusing one open `AudioFileReader` keeps reading the originally checked file even if the path is replaced.
     @Test func sharedReaderReadsOriginalOpenFileAfterPathReplacement() async throws {
         let directory = try TestAudio.temporaryDirectory()
