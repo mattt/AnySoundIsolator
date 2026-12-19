@@ -11,6 +11,11 @@
     @Suite struct InworldAssetTests {
         let data = InworldFixture.bytes(70_000)
 
+        /// Whether a location has an entry of any kind, which includes a symbolic link to nothing.
+        private static func hasEntry(at url: URL) -> Bool {
+            (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
+        }
+
         @Test func installationDownloadsVerifiesAndRecordsTheFile() async throws {
             try await withTemporaryDirectory { root in
                 let server = StubModelServer(files: [InworldFixture.path: data])
@@ -68,9 +73,9 @@
             }
         }
 
-        /// A misdirected snapshot link pointing to another revision's valid blob leaves both the other revision's
-        /// blob and the shared snapshot untouched on verification failure, and retrying `install` bypasses the
-        /// rejected entry and repairs the snapshot.
+        /// An entry that links to the valid blob of another revision fails verification.
+        /// The cleanup removes the entry and leaves the other revision's blob and entry,
+        /// and the next installation downloads the file.
         @Test func badSnapshotLinkDoesNotDeleteAnotherRevisionsBlob() async throws {
             try await withTemporaryDirectory { root in
                 let firstData = data
@@ -104,8 +109,9 @@
                 #expect(try Data(contentsOf: firstSnapshot) == firstData)
                 #expect(store.status(of: firstCheckpoint) == .installed)
                 #expect(store.status(of: secondCheckpoint) == .missing)
+                #expect(!Self.hasEntry(at: store.fileURL(for: secondCheckpoint)))
 
-                // Retrying `install` bypasses the rejected snapshot entry, downloads `secondData`, and recovers.
+                // The next installation downloads `secondData`.
                 server.setFile(InworldFixture.path, secondData)
                 try await store.install(secondCheckpoint)
                 #expect(store.status(of: secondCheckpoint) == .installed)
@@ -115,8 +121,8 @@
             }
         }
 
-        /// Cleanup leaves shared snapshots untouched so a concurrent `HubCache` write repairing a link is never
-        /// deleted, respects blob locks, and keeps lock files inside `.locks` even through a symlinked cache root.
+        /// Cleanup holds the cache's lock for the blob and keeps an entry that was repaired,
+        /// and its lock file is in `.locks` even when the cache directory is a symbolic link.
         @Test func cleanupLeavesLockedOrReplacedFilesIntact() async throws {
             try await withTemporaryDirectory { root in
                 var corrupt = data
@@ -124,7 +130,7 @@
                 let checkpoint = InworldFixture.checkpoint(for: data)
                 let repo = Repo.ID(namespace: "example", name: "voice-isolator-test")
 
-                // Use a symlinked cache root (`hub-link -> real-hub`) to verify locks stay inside `.locks`.
+                // The cache directory is a symbolic link (`hub-link -> real-hub`).
                 let realHub = root.appending(path: "real-hub", directoryHint: .isDirectory)
                 try FileManager.default.createDirectory(at: realHub, withIntermediateDirectories: true)
                 let symlinkHub = root.appending(path: "hub-link")
@@ -151,8 +157,8 @@
                 try corrupt.write(to: blob)
                 try FileManager.default.createSymbolicLink(at: snapshot, withDestinationURL: blob)
 
-                // 1. Holding the blob lock prevents `discardBlob` from deleting the contested blob,
-                // and the lock lives inside `<symlinkHub>/.locks/...` rather than beside the blob.
+                // 1. While a writer holds the blob lock, cleanup removes neither the blob nor the entry,
+                // and the lock is in `<cache>/.locks`, not beside the blob.
                 let expectedLock = store.cache.lockPath(for: blob).appendingPathExtension("lock")
                 #expect(expectedLock.path.contains("/.locks/"))
                 let lockFD = try #require(InworldAssetStore.tryAcquireCacheLock(for: blob, in: store.cache))
@@ -167,8 +173,7 @@
                 flock(lockFD, LOCK_UN)
                 close(lockFD)
 
-                // 2. A real `HubCache.storeData` write repairing the snapshot to another valid blob right before
-                // cleanup is never deleted.
+                // 2. An entry that `HubCache.storeData` repairs after the mismatch and before the cleanup stays.
                 let badEtag = InworldFixture.sha256(corrupt)
                 let validEtag = "repaired-\(checkpoint.sha256)"
                 try await store.cache.storeData(
@@ -182,46 +187,60 @@
                 let cache = store.cache
                 let validBytes = data
                 await #expect {
-                    try await store.verifyAndRecord(checkpoint) {
-                        let semaphore = DispatchSemaphore(value: 0)
-                        Task.detached {
-                            try? await cache.storeData(
-                                validBytes,
-                                repo: repo,
-                                kind: .model,
-                                revision: checkpoint.revision,
-                                filename: checkpoint.path,
-                                etag: validEtag
-                            )
-                            semaphore.signal()
+                    try await store.verifyAndRecord(
+                        checkpoint,
+                        beforeDiscard: {
+                            let semaphore = DispatchSemaphore(value: 0)
+                            Task.detached {
+                                try? await cache.storeData(
+                                    validBytes,
+                                    repo: repo,
+                                    kind: .model,
+                                    revision: checkpoint.revision,
+                                    filename: checkpoint.path,
+                                    etag: validEtag
+                                )
+                                semaphore.signal()
+                            }
+                            semaphore.wait()
                         }
-                        semaphore.wait()
-                    }
+                    )
                 } throws: { error in
                     (error as? SoundIsolationError)?.kind == .assetVerificationFailed
                 }
-                #expect(FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(snapshot.resolvingSymlinksInPath().lastPathComponent == validEtag)
                 #expect(try Data(contentsOf: snapshot) == data)
                 #expect(!FileManager.default.fileExists(atPath: blob.appendingPathExtension("lock").path))
 
-                // 3. A fresh store over the same cache recovers from a newly placed corrupt entry in one `install`.
+                // 3. Two faults at once take two installations: the entry links to a corrupt blob of another name,
+                // and `blobs/<sha256>` still holds the corrupt bytes of part 1.
+                // The first installation removes the entry, links the checkpoint's own blob, rejects it,
+                // and removes it. The second installation downloads.
                 var corrupt2 = data
                 corrupt2[1] ^= 0xAA
-                let badEtag2 = InworldFixture.sha256(corrupt2)
                 try await store.cache.storeData(
                     corrupt2,
                     repo: repo,
                     kind: .model,
                     revision: checkpoint.revision,
                     filename: checkpoint.path,
-                    etag: badEtag2
+                    etag: InworldFixture.sha256(corrupt2)
                 )
+                #expect(try Data(contentsOf: blob) == corrupt)
                 let freshStore = InworldAssetStore(
                     cacheDirectory: symlinkHub,
                     markerDirectory: root.appending(path: "verified"),
                     session: URLSession(configuration: configuration),
                     host: URL(string: "https://\(server.host)")!
                 )
+                await #expect {
+                    _ = try await freshStore.install(checkpoint)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+                #expect(server.downloadCount(of: checkpoint.path) == 0)
+                #expect(!FileManager.default.fileExists(atPath: blob.path))
+                #expect(!Self.hasEntry(at: snapshot))
                 try await freshStore.install(checkpoint)
                 #expect(server.downloadCount(of: checkpoint.path) == 1)
                 #expect(freshStore.status(of: checkpoint) == .installed)
@@ -229,8 +248,8 @@
             }
         }
 
-        /// A fresh store (as in a new `silence prepare` CLI process) recovers in one `install` call from both
-        /// a rejected misdirected snapshot symlink and a corrupt regular file at the snapshot path.
+        /// A new store, as in a new `silence prepare` process, repairs the cache in one installation:
+        /// from an entry that links to a corrupt blob, and from a corrupt regular file at the entry's location.
         @Test func freshStoreRecoversFromRejectedSnapshotInSingleInstall() async throws {
             try await withTemporaryDirectory { root in
                 var corrupt = data
@@ -239,7 +258,7 @@
                 let repo = Repo.ID(namespace: "example", name: "voice-isolator-test")
                 let server = StubModelServer(files: [InworldFixture.path: data])
 
-                // 1. First store rejects a misdirected snapshot link pointing to a corrupt blob.
+                // 1. The entry links to a corrupt blob. One installation removes the entry and downloads the file.
                 let firstStore = server.makeStore(root: root)
                 try await firstStore.cache.storeData(
                     corrupt,
@@ -249,169 +268,190 @@
                     filename: checkpoint.path,
                     etag: InworldFixture.sha256(corrupt)
                 )
-                await #expect {
-                    try await firstStore.verifyAndRecord(checkpoint)
-                } throws: { error in
-                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
-                }
                 let snapshot = firstStore.fileURL(for: checkpoint)
-                #expect(FileManager.default.fileExists(atPath: snapshot.path))
+                try await firstStore.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 1)
+                #expect(firstStore.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
 
-                // A brand-new store over the same cache repairs the rejected snapshot in a single `install`.
+                // 2. A corrupt regular file replaces the entry. One installation removes it,
+                // and the cache links the valid blob again without a download.
+                try FileManager.default.removeItem(at: snapshot)
+                try corrupt.write(to: snapshot)
                 let secondStore = server.makeStore(root: root)
+                #expect(secondStore.status(of: checkpoint) == .missing)
                 try await secondStore.install(checkpoint)
                 #expect(server.downloadCount(of: checkpoint.path) == 1)
                 #expect(secondStore.status(of: checkpoint) == .installed)
-                #expect(try Data(contentsOf: snapshot) == data)
-
-                // 2. Replace the snapshot with a corrupt regular file; a third fresh store recovers in one `install`.
-                try FileManager.default.removeItem(at: snapshot)
-                try corrupt.write(to: snapshot)
-                let thirdStore = server.makeStore(root: root)
-                #expect(thirdStore.status(of: checkpoint) == .missing)
-                try await thirdStore.install(checkpoint)
-                #expect(server.downloadCount(of: checkpoint.path) == 2)
-                #expect(thirdStore.status(of: checkpoint) == .installed)
+                #expect(snapshot.resolvingSymlinksInPath().lastPathComponent == checkpoint.sha256)
                 #expect(try Data(contentsOf: snapshot) == data)
             }
         }
 
-        /// Cancelling or encountering a read error while checking an existing valid shared blob during installation
-        /// propagates the error without deleting the blob or publishing the snapshot.
-        @Test func cancellationAndReadErrorDuringExistingBlobHashPreserveValidBlob() async throws {
+        /// A valid blob without a snapshot entry is linked and verified without a download.
+        /// An error while the store reads the blob propagates, and the blob stays.
+        @Test func existingBlobIsLinkedAndVerifiedWithoutADownload() async throws {
             try await withTemporaryDirectory { root in
-                // 3 MiB spans multiple 1 MiB hash blocks so cancellation fires mid-hash.
-                let largeData = InworldFixture.bytes(3 << 20)
-                let checkpoint = InworldFixture.checkpoint(for: largeData)
-                let server = StubModelServer(files: [InworldFixture.path: largeData])
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
                 let store = server.makeStore(root: root)
-
                 let blob = store.blobURL(for: checkpoint)
                 let snapshot = store.fileURL(for: checkpoint)
                 try FileManager.default.createDirectory(
                     at: blob.deletingLastPathComponent(),
                     withIntermediateDirectories: true
                 )
-                try largeData.write(to: blob)
-                let beforeIdentity = try #require(InworldAssetStore.fileIdentity(blob))
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                try data.write(to: blob)
+                let before = try #require(InworldAssetStore.fileIdentity(blob))
 
-                // 1a. Cancel mid-hash (block 1 of 3) while checking the existing shared blob after download.
-                let midHashCancelled = Task {
-                    try await store.install(
-                        checkpoint,
-                        onExistingBlobHashBlock: {
-                            withUnsafeCurrentTask { $0?.cancel() }
-                        }
-                    )
-                }
-                await #expect(throws: CancellationError.self) { _ = try await midHashCancelled.value }
-                #expect(InworldAssetStore.fileIdentity(blob) == beforeIdentity)
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
-
-                // 1b. Cancel on the last hash block (block 3 of 3) so hashing finishes and execution reaches
-                // the cancellation check immediately before `cache.storeFile(...)`.
-                let blocksHashed = Mutex(0)
-                let lastBlockCancelled = Task {
-                    try await store.install(
-                        checkpoint,
-                        onExistingBlobHashBlock: {
-                            let count = blocksHashed.withLock { count -> Int in
-                                count += 1
-                                return count
-                            }
-                            if count == 3 {
-                                withUnsafeCurrentTask { $0?.cancel() }
-                            }
-                        }
-                    )
-                }
-                await #expect(throws: CancellationError.self) { _ = try await lastBlockCancelled.value }
-                #expect(blocksHashed.withLock { $0 } == 3)
-                #expect(InworldAssetStore.fileIdentity(blob) == beforeIdentity)
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
-
-                // 2. An I/O error while reading the existing shared blob also propagates without deleting the blob.
+                // 1. The blob cannot be read: the error is not a verification failure, and nothing is removed.
                 #expect(chmod(blob.path, 0) == 0)
                 defer { _ = chmod(blob.path, 0o600) }
-                await #expect(throws: (any Error).self) {
+                await #expect {
                     _ = try await store.install(checkpoint)
+                } throws: { error in
+                    (error as? POSIXError)?.code == .EACCES
                 }
                 #expect(chmod(blob.path, 0o600) == 0)
-                let afterIdentity = try #require(InworldAssetStore.fileIdentity(blob))
-                #expect(afterIdentity.device == beforeIdentity.device)
-                #expect(afterIdentity.number == beforeIdentity.number)
-                #expect(afterIdentity.size == beforeIdentity.size)
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                let after = try #require(InworldAssetStore.fileIdentity(blob))
+                #expect(after.number == before.number)
+                #expect(after.size == before.size)
+                #expect(store.status(of: checkpoint) == .missing)
+
+                // 2. The blob can be read: the installation verifies it in place.
+                try await store.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 0)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(snapshot.resolvingSymlinksInPath().lastPathComponent == checkpoint.sha256)
+                #expect(InworldAssetStore.fileIdentity(blob)?.number == before.number)
             }
         }
 
-        /// Installation stops before publishing when the existing blob check cannot finish:
-        /// when the blob lock stays busy, when removing a confirmed-corrupt blob fails, or when
-        /// looking up the blob fails for a non-ENOENT reason.
-        @Test func installationStopsBeforePublishingWhenBlobCheckCannotFinish() async throws {
+        /// Another writer holds the blob lock when the installation starts, and the blob is absent.
+        /// The writer leaves a truncated blob and releases the lock.
+        /// The installation waits for the lock, rejects the blob, removes it and its entry, and throws.
+        /// The next installation downloads the file.
+        @Test func truncatedBlobThatAWriterLeavesIsRejectedAndRemoved() async throws {
+            try await withTemporaryDirectory { root in
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+                let blob = store.blobURL(for: checkpoint)
+                let snapshot = store.fileURL(for: checkpoint)
+                try FileManager.default.createDirectory(
+                    at: blob.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+
+                let lockFD = try #require(InworldAssetStore.tryAcquireCacheLock(for: blob, in: store.cache))
+                var isLocked = true
+                defer {
+                    if isLocked {
+                        flock(lockFD, LOCK_UN)
+                        close(lockFD)
+                    }
+                }
+                #expect(!FileManager.default.fileExists(atPath: blob.path))
+                let installation = Task { try await store.install(checkpoint) }
+                // The request for the file's metadata comes before the wait for the lock.
+                try await waitUntil("the installation asks for the file") {
+                    server.requests.contains { $0.method == "HEAD" }
+                }
+                #expect(!Self.hasEntry(at: snapshot))
+                try data.prefix(1_000).write(to: blob)
+                flock(lockFD, LOCK_UN)
+                close(lockFD)
+                isLocked = false
+
+                await #expect {
+                    _ = try await installation.value
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .assetVerificationFailed else {
+                        return false
+                    }
+                    return error.message.contains("expected \(data.count) bytes, received 1000 bytes")
+                }
+                #expect(server.downloadCount(of: checkpoint.path) == 0)
+                #expect(store.status(of: checkpoint) == .missing)
+                #expect(!FileManager.default.fileExists(atPath: blob.path))
+                #expect(!Self.hasEntry(at: snapshot))
+
+                try await store.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 1)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
+            }
+        }
+
+        /// While another writer holds the blob lock, an installation that finds a corrupt file
+        /// throws and changes nothing, and it sends no request. After the writer releases the lock,
+        /// one installation repairs the cache.
+        /// A directory in the blob's place is reported, and it is not recorded as verified.
+        ///
+        /// The time limit ends the test if the store removes the entry while the lock is held,
+        /// because the download would then wait for that lock.
+        @Test(.timeLimit(.minutes(1))) func installationLeavesACorruptFileToTheWriterThatHoldsTheLock() async throws {
             try await withTemporaryDirectory { root in
                 var corrupt = data
                 corrupt[0] ^= 0xFF
                 let checkpoint = InworldFixture.checkpoint(for: data)
                 let server = StubModelServer(files: [InworldFixture.path: data])
                 let store = server.makeStore(root: root)
-
                 let blob = store.blobURL(for: checkpoint)
-                let blobsDir = blob.deletingLastPathComponent()
                 let snapshot = store.fileURL(for: checkpoint)
-                try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(
+                    at: blob.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try FileManager.default.createDirectory(
+                    at: snapshot.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
                 try corrupt.write(to: blob)
+                try FileManager.default.createSymbolicLink(at: snapshot, withDestinationURL: blob)
+                let corruptIdentity = try #require(InworldAssetStore.fileIdentity(blob))
 
-                // 1. Busy blob lock: installation retries until timeout and throws without publishing.
+                // 1. The lock is held.
                 let lockFD = try #require(InworldAssetStore.tryAcquireCacheLock(for: blob, in: store.cache))
-                await #expect {
-                    _ = try await store.install(checkpoint, blobLockTimeout: .milliseconds(60))
-                } throws: { error in
-                    guard let error = error as? SoundIsolationError, error.kind == .assetVerificationFailed else {
-                        return false
-                    }
-                    return error.message.contains("cache lock")
-                }
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
-                flock(lockFD, LOCK_UN)
-                close(lockFD)
-
-                // 2. Removal failure on confirmed-corrupt blob: read-only blobs directory stops publication.
-                #expect(chmod(blobsDir.path, 0o500) == 0)
-                defer { _ = chmod(blobsDir.path, 0o700) }
-                await #expect(throws: (any Error).self) {
-                    _ = try await store.install(checkpoint)
-                }
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
-                #expect(chmod(blobsDir.path, 0o700) == 0)
-
-                // 3. Non-ENOENT lookup failure on blob (`EACCES` on blobs directory) propagates `POSIXError.EACCES`
-                // directly from the blob check before `cache.storeFile` runs.
-                #expect(chmod(blobsDir.path, 0o000) == 0)
-                await #expect {
-                    _ = try await store.install(checkpoint)
-                } throws: { error in
-                    (error as? POSIXError)?.code == .EACCES
-                }
-                #expect(chmod(blobsDir.path, 0o700) == 0)
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
-
-                // 4. Non-regular entry (a directory) at `blobs/<sha256>` fails the blob check before `cache.storeFile`
-                // can link the snapshot to it.
-                try FileManager.default.removeItem(at: blob)
-                try FileManager.default.createDirectory(at: blob, withIntermediateDirectories: true)
                 await #expect {
                     _ = try await store.install(checkpoint)
                 } throws: { error in
                     (error as? SoundIsolationError)?.kind == .assetVerificationFailed
                 }
-                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(server.requests.isEmpty)
+                #expect(InworldAssetStore.fileIdentity(blob) == corruptIdentity)
+                #expect(InworldAssetStore.fileIdentity(snapshot) == corruptIdentity)
+                flock(lockFD, LOCK_UN)
+                close(lockFD)
+
+                // 2. The lock is free.
+                try await store.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 1)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
+
+                // 3. A directory is at `blobs/<sha256>`, and no entry exists.
+                let other = server.makeStore(root: root.appending(path: "other"))
+                let directory = other.blobURL(for: checkpoint)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                await #expect {
+                    _ = try await other.install(checkpoint)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .assetVerificationFailed else {
+                        return false
+                    }
+                    return error.message.contains("not a regular file")
+                }
+                #expect(server.downloadCount(of: checkpoint.path) == 1)
+                #expect(other.status(of: checkpoint) == .missing)
+                var isDirectory: ObjCBool = false
+                #expect(FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory))
+                #expect(isDirectory.boolValue)
             }
         }
 
-        /// Installation propagates non-ENOENT snapshot lookup errors without downloading, treats broken
-        /// symlinks as missing, and reuses a valid snapshot repaired concurrently before publication.
+        /// An installation propagates a lookup error other than an absent file and sends no request,
+        /// keeps an entry that another writer repairs before the cleanup, and treats a broken link as absent.
         @Test func installPropagatesNonENOENTLookupErrorAndReusesConcurrentlyRepairedSnapshot() async throws {
             try await withTemporaryDirectory { root in
                 var corrupt = data
@@ -423,7 +463,7 @@
                 let snapshot = store.fileURL(for: checkpoint)
                 let snapshotDir = snapshot.deletingLastPathComponent()
 
-                // 1. A non-ENOENT `stat` error (`EACCES`) on an unmarked valid snapshot propagates with zero downloads.
+                // 1. A `stat` error other than `ENOENT` (`EACCES`) for a valid file propagates, with no request.
                 try FileManager.default.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
                 try data.write(to: snapshot)
                 let validIdentity = try #require(InworldAssetStore.fileIdentity(snapshot))
@@ -438,8 +478,8 @@
                 #expect(server.requests.isEmpty)
                 #expect(InworldAssetStore.fileIdentity(snapshot) == validIdentity)
 
-                // 2. If another writer repairs a rejected snapshot before publication, `install` verifies
-                // and reuses the repaired snapshot instead of replacing it.
+                // 2. Another writer repairs a rejected entry before the cleanup.
+                // The installation keeps the repaired entry, verifies it, and downloads nothing.
                 try await store.cache.storeData(
                     corrupt,
                     repo: repo,
@@ -449,32 +489,35 @@
                     etag: InworldFixture.sha256(corrupt)
                 )
                 let repairedEtag = "repaired-\(checkpoint.sha256)"
-                let repairedTarget = Mutex<URL?>(nil)
                 let repairedIdentity = Mutex<InworldAssetStore.FileIdentity?>(nil)
+                let cache = store.cache
                 let validBytes = data
                 _ = try await store.install(
                     checkpoint,
-                    beforePublishing: {
-                        try? await store.cache.storeData(
-                            validBytes,
-                            repo: repo,
-                            kind: .model,
-                            revision: checkpoint.revision,
-                            filename: checkpoint.path,
-                            etag: repairedEtag
-                        )
-                        repairedTarget.withLock { $0 = snapshot.resolvingSymlinksInPath() }
+                    beforeDiscard: {
+                        let semaphore = DispatchSemaphore(value: 0)
+                        Task.detached {
+                            try? await cache.storeData(
+                                validBytes,
+                                repo: repo,
+                                kind: .model,
+                                revision: checkpoint.revision,
+                                filename: checkpoint.path,
+                                etag: repairedEtag
+                            )
+                            semaphore.signal()
+                        }
+                        semaphore.wait()
                         repairedIdentity.withLock { $0 = InworldAssetStore.fileIdentity(snapshot) }
                     }
                 )
-                let expectedTarget = try #require(repairedTarget.withLock { $0 })
                 let expectedIdentity = try #require(repairedIdentity.withLock { $0 })
-                #expect(expectedTarget.lastPathComponent == repairedEtag)
-                #expect(snapshot.resolvingSymlinksInPath() == expectedTarget)
+                #expect(snapshot.resolvingSymlinksInPath().lastPathComponent == repairedEtag)
                 #expect(InworldAssetStore.fileIdentity(snapshot) == expectedIdentity)
                 #expect(store.status(of: checkpoint) == .installed)
+                #expect(server.downloadCount(of: checkpoint.path) == 0)
 
-                // 3. A broken symlink at the snapshot path (`ENOENT` on `stat`) is treated as missing and repaired.
+                // 3. A broken symbolic link at the entry's location (`ENOENT`) is absent, and it is replaced.
                 let freshStore = server.makeStore(root: root, markers: "broken-link-markers")
                 try FileManager.default.removeItem(at: snapshot)
                 try FileManager.default.createSymbolicLink(
