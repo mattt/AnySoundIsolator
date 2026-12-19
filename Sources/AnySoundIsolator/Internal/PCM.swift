@@ -44,19 +44,31 @@ enum PCM {
     /// It is far above any rate of real audio, and it keeps frame counts and time scales in range.
     static let maximumSampleRate = 16_777_216.0
 
+    /// Validates a sample rate and channel count against malformed values and package limits.
+    ///
+    /// Malformed values (nonfinite or nonpositive) throw ``SoundIsolationError/Kind/invalidAudio``.
+    /// Valid values above package conversion limits throw ``SoundIsolationError/Kind/unsupportedAudioFormat``.
+    static func validateFormat(sampleRate: Double, channelCount: Int) throws {
+        guard sampleRate.isFinite, sampleRate > 0, channelCount > 0 else {
+            throw SoundIsolationError.invalidAudio(
+                "The audio must have at least one channel and a finite positive sample rate; "
+                    + "got \(channelCount) channels at \(sampleRate) Hz."
+            )
+        }
+        guard sampleRate <= maximumSampleRate, channelCount <= maximumChannelCount else {
+            throw SoundIsolationError.unsupportedAudioFormat(
+                "Audio with \(channelCount) channels at \(sampleRate) Hz exceeds the supported limit "
+                    + "of \(maximumChannelCount) channels and \(maximumSampleRate) Hz."
+            )
+        }
+    }
+
     /// Returns the deinterleaved Float32 format for a sample rate and a channel count.
     ///
     /// The values can come from a caller's request or from an engine,
     /// so the method checks them before it converts them to unsigned integers.
     static func floatFormat(sampleRate: Double, channelCount: Int) throws -> AVAudioFormat {
-        guard sampleRate.isFinite, sampleRate > 0, sampleRate <= maximumSampleRate,
-            (1 ... maximumChannelCount).contains(channelCount)
-        else {
-            throw SoundIsolationError.invalidAudio(
-                "The audio must have a channel and a positive sample rate; "
-                    + "it has \(channelCount) channels at \(sampleRate) Hz."
-            )
-        }
+        try validateFormat(sampleRate: sampleRate, channelCount: channelCount)
         var description = AudioStreamBasicDescription(
             mSampleRate: sampleRate,
             mFormatID: kAudioFormatLinearPCM,
@@ -155,19 +167,27 @@ struct Intake {
     /// Copies a buffer's samples, converting the sample format if needed.
     mutating func samples(from buffer: AVAudioPCMBuffer) throws -> AudioSamples {
         let format = try configure(for: buffer.format)
-        guard let converter else { return PCM.samples(from: buffer) }
-        guard buffer.frameLength > 0 else {
-            return AudioSamples(uncheckedChannelCount: Int(format.channelCount))
+        let samples: AudioSamples
+        if let converter {
+            guard buffer.frameLength > 0 else {
+                return AudioSamples(uncheckedChannelCount: Int(format.channelCount))
+            }
+            guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength) else {
+                throw SoundIsolationError.invalidAudio("An audio buffer could not be allocated.")
+            }
+            do {
+                try converter.convert(to: converted, from: buffer)
+            } catch {
+                throw SoundIsolationError.backendFailure(underlying: error)
+            }
+            samples = PCM.samples(from: converted)
+        } else {
+            samples = PCM.samples(from: buffer)
         }
-        guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength) else {
-            throw SoundIsolationError.invalidAudio("An audio buffer could not be allocated.")
+        guard samples.allSamplesFinite else {
+            throw SoundIsolationError.invalidAudio("The audio contains NaN or infinite samples.")
         }
-        do {
-            try converter.convert(to: converted, from: buffer)
-        } catch {
-            throw SoundIsolationError.backendFailure(underlying: error)
-        }
-        return PCM.samples(from: converted)
+        return samples
     }
 
     private mutating func configure(for source: AVAudioFormat) throws -> AVAudioFormat {

@@ -262,6 +262,30 @@
             }
         }
 
+        /// Invalid requests are rejected before checking availability or loading weights.
+        @Test(arguments: [
+            (
+                SoundIsolationRequest(sound: .voice, sampleRate: .nan, channelCount: 0),
+                SoundIsolationError.Kind.invalidAudio
+            ),
+            (SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 0), .invalidAudio),
+            (SoundIsolationRequest(sound: .voice, sampleRate: -1, channelCount: 1), .invalidAudio),
+            (SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 65_536), .unsupportedAudioFormat),
+            (SoundIsolationRequest(sound: .voice, sampleRate: 16_777_217, channelCount: 1), .unsupportedAudioFormat),
+        ])
+        func inworldModelRefusesInvalidRequestsBeforeAvailability(
+            request: SoundIsolationRequest,
+            expectedKind: SoundIsolationError.Kind
+        ) async throws {
+            let file = URL(fileURLWithPath: "/nonexistent/denoiser.safetensors")
+            let model = InworldSoundIsolationModel(assets: .file(file))
+            await #expect {
+                _ = try await model.makeExecutor(for: request)
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == expectedKind
+            }
+        }
+
         @Test func builtInCheckpointIsTheReleasedOfflineFile() {
             let model = InworldSoundIsolationModel()
             #expect(model.assets == .builtIn)

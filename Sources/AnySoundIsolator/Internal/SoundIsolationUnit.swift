@@ -259,6 +259,9 @@ final class SoundIsolationUnit {
                 "The input has channels with \(input.channels.map(\.count)) samples, which are not equal."
             )
         }
+        guard input.allSamplesFinite else {
+            throw SoundIsolationError.invalidAudio("The audio contains NaN or infinite samples.")
+        }
         var result = AudioSamples(uncheckedChannelCount: channelCount)
         for index in result.channels.indices {
             result.channels[index].reserveCapacity(frameCount)

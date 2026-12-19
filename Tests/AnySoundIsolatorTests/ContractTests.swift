@@ -378,8 +378,10 @@ import Testing
     @Test(arguments: [Double.infinity, .nan, -48_000, 0, 1e12])
     func executorWithAnInvalidSampleRateIsAnError(sampleRate: Double) async throws {
         let isolator = SoundIsolator(model: StandInModel(sampleRate: sampleRate))
-        await #expect(throws: SoundIsolationError.self) {
+        await #expect {
             _ = try await isolator.isolate(try TestAudio.buffer([input]))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidResult
         }
     }
 
@@ -394,17 +396,49 @@ import Testing
     }
 
     @Test(arguments: [
-        SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: -1),
-        SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 0),
-        SoundIsolationRequest(sound: .voice, sampleRate: -1, channelCount: 1),
-        SoundIsolationRequest(sound: .voice, sampleRate: .nan, channelCount: 1),
-        SoundIsolationRequest(sound: .voice, sampleRate: .infinity, channelCount: 2),
+        (
+            SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: -1),
+            SoundIsolationError.Kind.invalidAudio
+        ),
+        (SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 0), .invalidAudio),
+        (SoundIsolationRequest(sound: .voice, sampleRate: -1, channelCount: 1), .invalidAudio),
+        (SoundIsolationRequest(sound: .voice, sampleRate: .nan, channelCount: 1), .invalidAudio),
+        (SoundIsolationRequest(sound: .voice, sampleRate: .infinity, channelCount: 2), .invalidAudio),
+        (SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 65_536), .unsupportedAudioFormat),
+        (SoundIsolationRequest(sound: .voice, sampleRate: 16_777_217, channelCount: 1), .unsupportedAudioFormat),
     ])
-    func systemModelRefusesAnInvalidRequest(request: SoundIsolationRequest) async throws {
+    func systemModelRefusesAnInvalidRequest(
+        request: SoundIsolationRequest,
+        expectedKind: SoundIsolationError.Kind
+    ) async throws {
         try #require(SystemSoundIsolationModel().isAvailable)
-        await #expect(throws: SoundIsolationError.self) {
+        await #expect {
             _ = try await SystemSoundIsolationModel().makeExecutor(for: request)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == expectedKind
         }
+    }
+
+    @Test(arguments: [Float.nan, .infinity, -.infinity] as [Float])
+    func nonfiniteSamplesAreRefusedBeforeReachingEngine(badValue: Float) async throws {
+        let executors = Counter()
+        let isolator = SoundIsolator(model: StandInModel(executors: executors))
+        var samples = TestAudio.voice(seconds: 0.1)
+        samples[10] = badValue
+        let buffer = try TestAudio.buffer([samples])
+        await #expect {
+            _ = try await isolator.isolate(buffer)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect(await executors.value == 0)
+
+        await #expect {
+            _ = try await TestAudio.collect(isolator.streamIsolation(of: Buffers([buffer])))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect(await executors.value == 0)
     }
 
     @Test func engineErrorKeepsItsCause() async throws {

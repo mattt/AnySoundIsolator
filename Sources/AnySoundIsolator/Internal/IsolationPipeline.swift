@@ -98,9 +98,23 @@ actor IsolationPipeline {
     }
 
     private func configure(sampleRate: Double, channelCount: Int) async throws {
-        // Check the format before a model or a conversion reads it.
+        // Check the format and known conversion limits before a model creates executors or loads weights.
         _ = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
         try model.validateSound(sound)
+        if let fixedRate = model.capabilities.nativeSampleRates.fixedSampleRate,
+            fixedRate.isFinite, fixedRate > 0, fixedRate <= PCM.maximumSampleRate,
+            fixedRate != sampleRate
+        {
+            guard model.capabilities.resamplesOtherSampleRates else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "The model runs at \(fixedRate) Hz and does not resample \(sampleRate) Hz input."
+                )
+            }
+            let preflightChannels =
+                model.capabilities.nativeChannels.acceptsNatively(channelCount) ? channelCount : 1
+            _ = try StreamResampler(from: sampleRate, to: fixedRate, channelCount: preflightChannels)
+            _ = try StreamResampler(from: fixedRate, to: sampleRate, channelCount: preflightChannels)
+        }
         let request = SoundIsolationRequest(sound: sound, sampleRate: sampleRate, channelCount: channelCount)
         var executors: [any SoundIsolationExecutor]
         do {
@@ -124,9 +138,13 @@ actor IsolationPipeline {
                     "The executor takes \(executor.channelCount) channels, and the input has \(channelCount)."
                 )
             }
-            guard executor.sampleRate.isFinite, executor.sampleRate > 0, executor.latency >= 0 else {
+            guard executor.sampleRate.isFinite, executor.sampleRate > 0,
+                executor.sampleRate <= PCM.maximumSampleRate,
+                (1 ... PCM.maximumChannelCount).contains(executor.channelCount),
+                executor.latency >= 0
+            else {
                 throw SoundIsolationError.invalidResult(
-                    "The executor reports a sample rate of \(executor.sampleRate) Hz "
+                    "The executor reports \(executor.channelCount) channels at \(executor.sampleRate) Hz "
                         + "and a latency of \(executor.latency) frames."
                 )
             }

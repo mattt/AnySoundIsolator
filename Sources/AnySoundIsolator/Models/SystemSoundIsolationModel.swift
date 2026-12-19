@@ -124,8 +124,9 @@ public struct SystemSoundIsolationModel: SoundIsolationModel {
     ///   or ``SoundIsolationError/Kind/backendFailure`` with the unit's status
     ///   when the unit fails to start for a format that it accepts.
     public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
-        // The isolator checks the sound before it asks; a direct caller may not.
+        // The isolator checks the sound and format before it asks; a direct caller may not.
         try validateSound(request.sound)
+        try PCM.validateFormat(sampleRate: request.sampleRate, channelCount: request.channelCount)
         guard SoundIsolationUnit.isInstalled else {
             throw SoundIsolationError.unavailableModel(
                 "This system has no sound isolation audio unit."

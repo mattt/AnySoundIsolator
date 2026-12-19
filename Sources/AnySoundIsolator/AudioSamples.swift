@@ -80,6 +80,11 @@ extension AudioSamples {
         channels.allSatisfy { $0.count == frameCount }
     }
 
+    /// Whether every sample in every channel is finite (not NaN or infinite).
+    var allSamplesFinite: Bool {
+        channels.allSatisfy { $0.allSatisfy(\.isFinite) }
+    }
+
     /// Appends the frames of other audio with the same channel count.
     mutating func append(_ other: AudioSamples) {
         precondition(other.channelCount == channelCount)

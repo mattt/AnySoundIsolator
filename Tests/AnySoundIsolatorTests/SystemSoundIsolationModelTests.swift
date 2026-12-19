@@ -173,6 +173,22 @@ struct SystemSoundIsolationModelTests {
         let output = try await stereo.process(try AudioSamples(channels: [voice, voice]))
         #expect(output.channelCount == 2)
         #expect(output.frameCount == voice.count)
+
+        // Nonfinite samples are refused directly by the executor as well as by the isolator.
+        for badValue in [Float.nan, .infinity, -.infinity] {
+            var bad = voice
+            bad[5] = badValue
+            await #expect {
+                _ = try await executor.process(try AudioSamples(channels: [bad]))
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .invalidAudio
+            }
+            await #expect {
+                _ = try await SoundIsolator(model: model).isolate(try TestAudio.buffer([bad]))
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .invalidAudio
+            }
+        }
     }
 
     /// The unit checks for cancellation before each block, so a cancelled call does not reach the unit,
