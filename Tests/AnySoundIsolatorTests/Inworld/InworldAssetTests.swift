@@ -386,12 +386,26 @@
                 #expect(!FileManager.default.fileExists(atPath: snapshot.path))
                 #expect(chmod(blobsDir.path, 0o700) == 0)
 
-                // 3. Non-ENOENT lookup failure on blob (`EACCES` on blobs directory) stops before publication.
+                // 3. Non-ENOENT lookup failure on blob (`EACCES` on blobs directory) propagates `POSIXError.EACCES`
+                // directly from the blob check before `cache.storeFile` runs.
                 #expect(chmod(blobsDir.path, 0o000) == 0)
-                await #expect(throws: (any Error).self) {
+                await #expect {
                     _ = try await store.install(checkpoint)
+                } throws: { error in
+                    (error as? POSIXError)?.code == .EACCES
                 }
                 #expect(chmod(blobsDir.path, 0o700) == 0)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+
+                // 4. Non-regular entry (a directory) at `blobs/<sha256>` fails the blob check before `cache.storeFile`
+                // can link the snapshot to it.
+                try FileManager.default.removeItem(at: blob)
+                try FileManager.default.createDirectory(at: blob, withIntermediateDirectories: true)
+                await #expect {
+                    _ = try await store.install(checkpoint)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
                 #expect(!FileManager.default.fileExists(atPath: snapshot.path))
             }
         }
