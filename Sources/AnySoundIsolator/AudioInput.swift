@@ -19,20 +19,25 @@ import AVFoundation
 ///
 /// The type has the role of `AnalyzerInput` in the Speech framework.
 public struct AudioInput: @unchecked Sendable {
-    /// The package's own copy of the audio.
+    /// The package's private immutable copy of the audio.
+    let storage: AVAudioPCMBuffer
+
+    /// An independent copy of the audio buffer.
     ///
-    /// Do not change this buffer.
-    public let buffer: AVAudioPCMBuffer
+    /// Each access returns a new buffer, so changes to it do not affect this value or other tasks.
+    public var buffer: AVAudioPCMBuffer {
+        PCM.copy(of: storage)
+    }
 
     /// Creates an input with a copy of a buffer's audio.
     ///
     /// - Parameter buffer: Audio in any PCM format. You can reuse the buffer afterward.
     public init(buffer: AVAudioPCMBuffer) {
-        self.buffer = PCM.copy(of: buffer)
+        self.storage = PCM.copy(of: buffer)
     }
 
     /// Wraps a buffer that the package made and that nothing else holds.
     init(owning buffer: AVAudioPCMBuffer) {
-        self.buffer = buffer
+        self.storage = buffer
     }
 }

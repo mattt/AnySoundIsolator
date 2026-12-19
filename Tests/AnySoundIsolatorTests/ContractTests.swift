@@ -234,6 +234,57 @@ import Testing
         #expect(audio.framePosition == 7)
     }
 
+    /// Modifying buffers obtained from `AudioInput` or `IsolatedAudio` does not change the wrappers
+    /// or race with concurrent reads across tasks.
+    @Test func mutatingObtainedBuffersDoesNotAffectWrappersOrConcurrentReads() async throws {
+        let original = TestAudio.voice(seconds: 0.1)
+        let input = AudioInput(buffer: try TestAudio.buffer([original]))
+        let obtainedInput = input.buffer
+        let inputData = try #require(obtainedInput.floatChannelData)[0]
+        for index in 0 ..< Int(obtainedInput.frameLength) { inputData[index] = 7 }
+        obtainedInput.frameLength = 1
+        #expect(TestAudio.channels(input.buffer) == [original])
+
+        let isolator = SoundIsolator(model: StandInModel(gain: 0.5))
+        let audio = try await isolator.isolate(try TestAudio.buffer([original]))
+        let expectedIsolated = original.map { $0 * 0.5 }
+        let expectedBackground = zip(original, expectedIsolated).map { $0 - $1 }
+
+        // Mutate buffers obtained from `IsolatedAudio` and confirm private storage is unchanged.
+        let obtainedIsolated = audio.buffer
+        let obtainedSource = audio.source
+        for mutated in [obtainedIsolated, obtainedSource] {
+            let data = try #require(mutated.floatChannelData)[0]
+            for index in 0 ..< Int(mutated.frameLength) { data[index] = -9 }
+            mutated.frameLength = 0
+        }
+        #expect(TestAudio.channels(audio.buffer) == [expectedIsolated])
+        #expect(TestAudio.channels(audio.source) == [original])
+        #expect(TestAudio.maximumDifference(TestAudio.channels(audio.background())[0], expectedBackground) < 1e-6)
+
+        // Concurrent mutation of obtained buffers alongside `background()` and `mixed(backgroundLevel:)`.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for _ in 0 ..< 50 {
+                    let copy = audio.source
+                    if let data = copy.floatChannelData?[0] {
+                        for index in 0 ..< Int(copy.frameLength) { data[index] = 42 }
+                    }
+                    copy.frameLength = 1
+                }
+            }
+            group.addTask {
+                for _ in 0 ..< 50 {
+                    let background = TestAudio.channels(audio.background())[0]
+                    #expect(TestAudio.maximumDifference(background, expectedBackground) < 1e-6)
+                    let mixed = TestAudio.channels(audio.mixed(backgroundLevel: 1))[0]
+                    #expect(TestAudio.maximumDifference(mixed, original) < 1e-6)
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
     @Test func emptyInputGivesNoOutput() async throws {
         let isolator = SoundIsolator(model: StandInModel())
         let result = try await TestAudio.collect(isolator.streamIsolation(of: Buffers([])))

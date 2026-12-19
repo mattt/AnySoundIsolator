@@ -172,9 +172,10 @@ public struct SoundIsolator: Sendable {
             let backgroundFile = try backgroundLocation.map { try StagedAudioFile(destination: $0, format: format) }
             if let backgroundFile { staged.append(backgroundFile) }
             for try await audio in streamIsolation(contentsOf: source, options: options) {
-                try isolatedFile.write(audio.buffer)
+                try isolatedFile.write(audio.isolatedStorage)
                 try backgroundFile?.write(audio.background())
-                progress?.completedUnitCount = audio.framePosition + AVAudioFramePosition(audio.buffer.frameLength)
+                progress?.completedUnitCount =
+                    audio.framePosition + AVAudioFramePosition(audio.isolatedStorage.frameLength)
             }
             try Task.checkCancellation()
             // Close each file before its move, so that its header is written.

@@ -103,8 +103,8 @@ where Source.Element == AudioInput {
                     // That is not the end of the input, so do not flush the engine.
                     try Task.checkCancellation()
                     if let input {
-                        let samples = try intake.samples(from: input.buffer)
-                        let sampleRate = input.buffer.format.sampleRate
+                        let samples = try intake.samples(from: input.storage)
+                        let sampleRate = input.storage.format.sampleRate
                         ready = try await pipeline.process(samples, sampleRate: sampleRate)
                     } else {
                         isFinished = true
