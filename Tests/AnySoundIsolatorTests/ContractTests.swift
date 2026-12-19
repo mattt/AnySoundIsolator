@@ -734,6 +734,39 @@ import Testing
         #expect(await created.value == 1)
     }
 
+    /// Cancellation by one lane's executor stops later lanes from running in both `process` and `finish`.
+    @Test(arguments: [false, true])
+    func cancellationBetweenLanesStopsRemainingLanes(duringFinish: Bool) async throws {
+        let processCalls = Mutex(0)
+        let finishCalls = Counter()
+        let model = StandInModel(
+            channelCount: 1,
+            afterProcess: { _ in
+                processCalls.withLock { $0 += 1 }
+                if !duringFinish { withUnsafeCurrentTask { $0?.cancel() } }
+            },
+            afterFinish: {
+                await finishCalls.increment()
+                if duringFinish { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        )
+        let channels = (1 ... 3).map { TestAudio.voice(seconds: 0.1, seed: UInt64($0)) }
+        let task = Task {
+            try await SoundIsolator(model: model).isolate(
+                try TestAudio.buffer(channels),
+                options: IsolationOptions(channelPolicy: .perChannel)
+            )
+        }
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        if duringFinish {
+            #expect(processCalls.withLock { $0 } == 3)
+            #expect(await finishCalls.value == 1)
+        } else {
+            #expect(processCalls.withLock { $0 } == 1)
+            #expect(await finishCalls.value == 0)
+        }
+    }
+
     @Test func failureEndsTheStream() async throws {
         struct SourceFailure: Error {}
         let buffer = try TestAudio.buffer([Array(input.prefix(1_000))])

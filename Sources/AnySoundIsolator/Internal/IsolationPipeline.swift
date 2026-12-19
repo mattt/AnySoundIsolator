@@ -63,6 +63,7 @@ actor IsolationPipeline {
             pendingSource.append(input)
             received += input.frameCount
             for index in lanes.indices {
+                try Task.checkCancellation()
                 var samples = AudioSamples(equalChannels: Array(input.channels[lanes[index].channels]))
                 if lanes[index].downmixes {
                     samples = samples.downmixed()
@@ -87,6 +88,7 @@ actor IsolationPipeline {
         guard !isFinished else { return [] }
         defer { release() }
         for index in lanes.indices {
+            try Task.checkCancellation()
             if let resampler = lanes[index].intoExecutor {
                 let flushed = try resampler.finish()
                 guard flushed.allSamplesFinite else {

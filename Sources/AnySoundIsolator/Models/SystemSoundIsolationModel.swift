@@ -116,6 +116,9 @@ public struct SystemSoundIsolationModel: SoundIsolationModel {
     /// Makes an executor that runs one audio unit at the input's sample rate.
     ///
     /// The executor takes the input's channels when there are one or two, and one channel otherwise.
+    /// If a direct call to ``SoundIsolationExecutor/process(_:)`` is cancelled after the first render block
+    /// has started, the audio unit has already consumed part of the input and its timeline cannot be rewound;
+    /// create a new executor rather than reusing the cancelled one.
     ///
     /// - Parameter request: The sound to isolate and the format of the input.
     /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unavailableModel``

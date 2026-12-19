@@ -295,15 +295,19 @@ final class SoundIsolationUnit {
     ///   - input: The next frames of the input. If it has fewer frames than `frameCount`,
     ///     the unit reads silence after them.
     ///   - frameCount: The number of frames to render.
+    ///   - afterBlock: Optional test hook called after rendering each block.
     /// - Returns: The next `frameCount` frames of the unit's output.
-    /// - Throws: ``SoundIsolationError/invalidAudio(_:)`` when the input does not have the unit's channel count
-    ///   or its channels have different lengths, before the unit reads it.
-    ///   `CancellationError` before each block of up to 4,096 frames when the task is cancelled.
-    ///   After an error from a later block, the unit has rendered part of the input.
-    func render(_ input: AudioSamples, frameCount: Int) throws -> AudioSamples {
+    /// - Throws: ``SoundIsolationError/Kind/invalidAudio`` when the input does not have the unit's channel count,
+    ///   its channels have different lengths, or it contains nonfinite samples, before the unit reads it.
+    ///   `CancellationError` before allocating, before each block of up to 4,096 frames, and after each block.
+    ///   After a cancellation during or after the first block, the unit has consumed input and cannot be reused.
+    func render(
+        _ input: AudioSamples,
+        frameCount: Int,
+        afterBlock: (() -> Void)? = nil
+    ) throws -> AudioSamples {
         // The render callback copies the same number of frames from each channel,
         // so a short channel would be read past its end.
-        // `AudioSamples.channels` is a public property, so its lengths can differ.
         guard input.channelCount == channelCount else {
             throw SoundIsolationError.invalidAudio(
                 "The system executor takes \(channelCount) channels, and the input has \(input.channelCount)."
@@ -317,6 +321,7 @@ final class SoundIsolationUnit {
         guard input.allSamplesFinite else {
             throw SoundIsolationError.invalidAudio("The audio contains NaN or infinite samples.")
         }
+        try Task.checkCancellation()
         var result = AudioSamples(uncheckedChannelCount: channelCount)
         for index in result.channels.indices {
             result.channels[index].reserveCapacity(frameCount)
@@ -355,6 +360,8 @@ final class SoundIsolationUnit {
             }
             sampleTime += Float64(count)
             rendered += count
+            afterBlock?()
+            try Task.checkCancellation()
         }
         return result
     }

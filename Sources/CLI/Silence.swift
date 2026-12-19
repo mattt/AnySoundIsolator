@@ -27,9 +27,16 @@ extension CancellableCommand {
         let command = self
         // Install and register signal handlers before starting work so early signals are not lost.
         let signals = await SignalHandlers.install(for: [SIGINT, SIGTERM])
-        let operation = Task { try await command.execute() }
-        signals.onSignal { operation.cancel() }
         defer { signals.remove() }
+        // Gate execution until `onSignal` has attached and delivered any signal that arrived during install.
+        let (gateStream, gate) = AsyncStream<Void>.makeStream()
+        let operation = Task {
+            for await _ in gateStream {}
+            try Task.checkCancellation()
+            try await command.execute()
+        }
+        signals.onSignal { operation.cancel() }
+        gate.finish()
         do {
             try await operation.value
         } catch is CancellationError {

@@ -275,8 +275,7 @@ struct SystemSoundIsolationModelTests {
         }
     }
 
-    /// The unit checks for cancellation before each block, so a cancelled call does not reach the unit,
-    /// and the executor still works.
+    /// The unit checks for cancellation before allocating, before each block, and after rendering each block.
     @Test func cancelledCallDoesNotReachTheUnit() async throws {
         let executor = try await SystemSoundIsolationModel(quality: .standard).makeExecutor(
             for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
@@ -287,7 +286,29 @@ struct SystemSoundIsolationModelTests {
             return try await executor.process(input)
         }
         await #expect(throws: CancellationError.self) { _ = try await task.value }
+
+        // Even a 0-frame call in a cancelled task throws `CancellationError` instead of succeeding.
+        let emptyTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await executor.process(try AudioSamples(channelCount: 1))
+        }
+        await #expect(throws: CancellationError.self) { _ = try await emptyTask.value }
         #expect(try await executor.process(input).frameCount == input.frameCount)
+
+        // Cancellation occurring during the last rendered block throws `CancellationError`.
+        let unit = try SoundIsolationUnit(
+            sampleRate: 48_000,
+            channelCount: 1,
+            soundType: Quality.standard.soundType,
+            wetDryMixPercent: 100
+        )
+        let shortInput = try AudioSamples(channels: [Array(TestAudio.voice(seconds: 0.1).prefix(512))])
+        let duringLastBlock = Task {
+            try unit.render(shortInput, frameCount: 512) {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        await #expect(throws: CancellationError.self) { _ = try await duringLastBlock.value }
     }
 
     @Test func threeChannelsAreDownmixedByDefault() async throws {
