@@ -231,6 +231,7 @@
         @discardableResult
         func install(
             _ checkpoint: InworldCheckpoint,
+            blobLockTimeout: Duration = .seconds(2),
             onExistingBlobHashBlock: (@Sendable () -> Void)? = nil
         ) async throws -> URL {
             let installation = installation(for: checkpoint)
@@ -288,28 +289,55 @@
                 try Task.checkCancellation()
 
                 // If a corrupt blob already occupies `blobs/<sha256>`, remove it under the blob lock only after
-                // confirming a size or digest mismatch and rechecking its identity. Propagate cancellation and I/O errors.
+                // confirming a size or digest mismatch and rechecking its identity. Stop before publication if the
+                // lock stays busy, lookup fails for a non-ENOENT reason, verification fails, or removal fails.
                 let expectedBlob = blobURL(for: checkpoint)
-                if FileManager.default.fileExists(atPath: expectedBlob.path) {
-                    try await files.run { [self] in
+                if try Self.lookupRegularFileIdentity(expectedBlob) != nil {
+                    let deadline = ContinuousClock.now + blobLockTimeout
+                    var finishedBlobCheck = false
+                    while !finishedBlobCheck {
                         try Task.checkCancellation()
-                        guard let lockFD = Self.tryAcquireCacheLock(for: expectedBlob, in: cache) else { return }
-                        defer {
-                            flock(lockFD, LOCK_UN)
-                            close(lockFD)
-                        }
-                        guard Self.fileIdentity(expectedBlob) != nil else { return }
-                        switch try Self.checkFile(
-                            at: expectedBlob,
-                            against: checkpoint,
-                            onBlock: onExistingBlobHashBlock
-                        ) {
-                        case .valid:
-                            break
-                        case .mismatch(_, let rejectedIdentity):
-                            if Self.fileIdentity(expectedBlob) == rejectedIdentity {
-                                try? FileManager.default.removeItem(at: expectedBlob)
+                        finishedBlobCheck = try await files.run { [self] in
+                            try Task.checkCancellation()
+                            let lockFD: Int32
+                            switch try Self.tryAcquireCacheLockThrowing(for: expectedBlob, in: cache) {
+                            case .acquired(let fd):
+                                lockFD = fd
+                            case .busy:
+                                return false
                             }
+                            defer {
+                                flock(lockFD, LOCK_UN)
+                                close(lockFD)
+                            }
+                            guard try Self.lookupRegularFileIdentity(expectedBlob) != nil else { return true }
+                            switch try Self.checkFile(
+                                at: expectedBlob,
+                                against: checkpoint,
+                                onBlock: onExistingBlobHashBlock
+                            ) {
+                            case .valid:
+                                return true
+                            case .mismatch(_, let rejectedIdentity):
+                                guard let currentIdentity = try Self.lookupRegularFileIdentity(expectedBlob) else {
+                                    return true
+                                }
+                                guard currentIdentity == rejectedIdentity else {
+                                    throw SoundIsolationError.assetVerificationFailed(
+                                        "The cached blob for \(checkpoint.path) changed while it was verified."
+                                    )
+                                }
+                                try FileManager.default.removeItem(at: expectedBlob)
+                                return true
+                            }
+                        }
+                        if !finishedBlobCheck {
+                            if ContinuousClock.now >= deadline {
+                                throw SoundIsolationError.assetVerificationFailed(
+                                    "Could not acquire the cache lock for \(checkpoint.path) before publishing."
+                                )
+                            }
+                            try await Task.sleep(for: .milliseconds(25))
                         }
                     }
                 }
@@ -493,22 +521,39 @@
             try? FileManager.default.removeItem(at: unResolvedBlob)
         }
 
+        /// Result of a non-blocking exclusive cache-lock attempt.
+        private enum CacheLockAttempt {
+            case acquired(Int32)
+            case busy
+        }
+
+        /// Attempts a non-blocking exclusive `flock` on the Hugging Face cache's `.locks` file for `path`,
+        /// distinguishing lock contention (`.busy`) from directory or open errors (thrown).
+        private static func tryAcquireCacheLockThrowing(for path: URL, in cache: HubCache) throws -> CacheLockAttempt {
+            let lockFile = cache.lockPath(for: path).appendingPathExtension("lock")
+            try FileManager.default.createDirectory(
+                at: lockFile.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
+            guard fd >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                return .acquired(fd)
+            }
+            let code = errno
+            close(fd)
+            if code == EWOULDBLOCK || code == EAGAIN {
+                return .busy
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+
         /// Acquires a non-blocking exclusive `flock` on the Hugging Face cache's `.locks` file for `path`.
         /// Returns the open lock descriptor on success, or `nil` when contended or unavailable.
         static func tryAcquireCacheLock(for path: URL, in cache: HubCache) -> Int32? {
-            let lockFile = cache.lockPath(for: path).appendingPathExtension("lock")
-            do {
-                try FileManager.default.createDirectory(
-                    at: lockFile.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-            } catch {
-                return nil
-            }
-            let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
-            guard fd >= 0 else { return nil }
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-                close(fd)
+            guard case .acquired(let fd) = try? tryAcquireCacheLockThrowing(for: path, in: cache) else {
                 return nil
             }
             return fd
@@ -547,6 +592,23 @@
         static func fileIdentity(_ url: URL) -> FileIdentity? {
             var info = stat()
             guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return FileIdentity(info)
+        }
+
+        /// Returns the identity of the regular file at `url`, `nil` only for `ENOENT` (missing path or broken link),
+        /// and throws for any other `stat` error or non-regular file type.
+        static func lookupRegularFileIdentity(_ url: URL) throws -> FileIdentity? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else {
+                let code = errno
+                if code == ENOENT { return nil }
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The file \(url.lastPathComponent) is not a regular file."
+                )
+            }
             return FileIdentity(info)
         }
 

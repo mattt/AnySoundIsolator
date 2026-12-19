@@ -321,6 +321,56 @@
             }
         }
 
+        /// Installation stops before publishing when the existing blob check cannot finish:
+        /// when the blob lock stays busy, when removing a confirmed-corrupt blob fails, or when
+        /// looking up the blob fails for a non-ENOENT reason.
+        @Test func installationStopsBeforePublishingWhenBlobCheckCannotFinish() async throws {
+            try await withTemporaryDirectory { root in
+                var corrupt = data
+                corrupt[0] ^= 0xFF
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+
+                let blob = store.blobURL(for: checkpoint)
+                let blobsDir = blob.deletingLastPathComponent()
+                let snapshot = store.fileURL(for: checkpoint)
+                try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+                try corrupt.write(to: blob)
+
+                // 1. Busy blob lock: installation retries until timeout and throws without publishing.
+                let lockFD = try #require(InworldAssetStore.tryAcquireCacheLock(for: blob, in: store.cache))
+                await #expect {
+                    _ = try await store.install(checkpoint, blobLockTimeout: .milliseconds(60))
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .assetVerificationFailed else {
+                        return false
+                    }
+                    return error.message.contains("cache lock")
+                }
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                flock(lockFD, LOCK_UN)
+                close(lockFD)
+
+                // 2. Removal failure on confirmed-corrupt blob: read-only blobs directory stops publication.
+                #expect(chmod(blobsDir.path, 0o500) == 0)
+                defer { _ = chmod(blobsDir.path, 0o700) }
+                await #expect(throws: (any Error).self) {
+                    _ = try await store.install(checkpoint)
+                }
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(chmod(blobsDir.path, 0o700) == 0)
+
+                // 3. Non-ENOENT lookup failure on blob (`EACCES` on blobs directory) stops before publication.
+                #expect(chmod(blobsDir.path, 0o000) == 0)
+                await #expect(throws: (any Error).self) {
+                    _ = try await store.install(checkpoint)
+                }
+                #expect(chmod(blobsDir.path, 0o700) == 0)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+            }
+        }
+
         /// Asset verification bounds reads to the pinned length, catches growing files with the EOF probe,
         /// and rejects a writerless FIFO without blocking (isolated in a child process with a timeout).
         @Test func verificationBoundsGrowingFileReadAndRejectsFIFOInChildProcess() async throws {
