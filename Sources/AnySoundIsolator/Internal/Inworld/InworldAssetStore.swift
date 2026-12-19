@@ -232,6 +232,7 @@
         func install(
             _ checkpoint: InworldCheckpoint,
             blobLockTimeout: Duration = .seconds(2),
+            beforePublishing: (@Sendable () async -> Void)? = nil,
             onExistingBlobHashBlock: (@Sendable () -> Void)? = nil
         ) async throws -> URL {
             let installation = installation(for: checkpoint)
@@ -247,7 +248,11 @@
                 try? FileManager.default.removeItem(at: marker)
                 progress.completedUnitCount = 0
 
-                if Self.fileIdentity(file) != nil {
+                var rejectedSnapshotIdentity: FileIdentity?
+                let initialIdentity = try await files.run {
+                    try Self.lookupRegularFileIdentity(file)
+                }
+                if initialIdentity != nil {
                     // Verify an already-cached file without a network request; repair a confirmed mismatch below.
                     let outcome = try await files.run { [self] in
                         let outcome = try verifyCachedFile(checkpoint)
@@ -259,9 +264,12 @@
                         }
                         return outcome
                     }
-                    if case .valid = outcome {
+                    switch outcome {
+                    case .valid:
                         progress.completedUnitCount = checkpoint.size
                         return file
+                    case .mismatch(_, let identity):
+                        rejectedSnapshotIdentity = identity
                     }
                 }
 
@@ -285,6 +293,34 @@
                 try Task.checkCancellation()
                 try await files.run {
                     _ = try Self.verifyFile(at: tempURL, against: checkpoint)
+                }
+                try Task.checkCancellation()
+
+                if let beforePublishing {
+                    await beforePublishing()
+                }
+                try Task.checkCancellation()
+
+                // Recheck the snapshot entry before publishing: if another writer repaired or created it
+                // while we were downloading, verify and reuse a valid entry rather than replacing it.
+                let currentSnapshotIdentity = try await files.run {
+                    try Self.lookupRegularFileIdentity(file)
+                }
+                if let currentSnapshotIdentity, currentSnapshotIdentity != rejectedSnapshotIdentity {
+                    let reusedValid = try await files.run { [self] in
+                        switch try verifyCachedFile(checkpoint) {
+                        case .valid(let verifiedIdentity):
+                            try recordMarker(for: checkpoint, identity: verifiedIdentity)
+                            return true
+                        case .mismatch(_, let identity):
+                            discardBlob(referencedBy: file, of: checkpoint, rejectedIdentity: identity)
+                            return false
+                        }
+                    }
+                    if reusedValid {
+                        progress.completedUnitCount = checkpoint.size
+                        return file
+                    }
                 }
                 try Task.checkCancellation()
 

@@ -371,6 +371,83 @@
             }
         }
 
+        /// Installation propagates non-ENOENT snapshot lookup errors without downloading, treats broken
+        /// symlinks as missing, and reuses a valid snapshot repaired concurrently before publication.
+        @Test func installPropagatesNonENOENTLookupErrorAndReusesConcurrentlyRepairedSnapshot() async throws {
+            try await withTemporaryDirectory { root in
+                var corrupt = data
+                corrupt[0] ^= 0xFF
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let repo = Repo.ID(namespace: "example", name: "voice-isolator-test")
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+                let snapshot = store.fileURL(for: checkpoint)
+                let snapshotDir = snapshot.deletingLastPathComponent()
+
+                // 1. A non-ENOENT `stat` error (`EACCES`) on an unmarked valid snapshot propagates with zero downloads.
+                try FileManager.default.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
+                try data.write(to: snapshot)
+                let validIdentity = try #require(InworldAssetStore.fileIdentity(snapshot))
+                #expect(chmod(snapshotDir.path, 0o000) == 0)
+                defer { _ = chmod(snapshotDir.path, 0o700) }
+                await #expect {
+                    _ = try await store.install(checkpoint)
+                } throws: { error in
+                    (error as? POSIXError)?.code == .EACCES
+                }
+                #expect(chmod(snapshotDir.path, 0o700) == 0)
+                #expect(server.requests.isEmpty)
+                #expect(InworldAssetStore.fileIdentity(snapshot) == validIdentity)
+
+                // 2. If another writer repairs a rejected snapshot before publication, `install` verifies
+                // and reuses the repaired snapshot instead of replacing it.
+                try await store.cache.storeData(
+                    corrupt,
+                    repo: repo,
+                    kind: .model,
+                    revision: checkpoint.revision,
+                    filename: checkpoint.path,
+                    etag: InworldFixture.sha256(corrupt)
+                )
+                let repairedEtag = "repaired-\(checkpoint.sha256)"
+                let repairedTarget = Mutex<URL?>(nil)
+                let repairedIdentity = Mutex<InworldAssetStore.FileIdentity?>(nil)
+                let validBytes = data
+                _ = try await store.install(
+                    checkpoint,
+                    beforePublishing: {
+                        try? await store.cache.storeData(
+                            validBytes,
+                            repo: repo,
+                            kind: .model,
+                            revision: checkpoint.revision,
+                            filename: checkpoint.path,
+                            etag: repairedEtag
+                        )
+                        repairedTarget.withLock { $0 = snapshot.resolvingSymlinksInPath() }
+                        repairedIdentity.withLock { $0 = InworldAssetStore.fileIdentity(snapshot) }
+                    }
+                )
+                let expectedTarget = try #require(repairedTarget.withLock { $0 })
+                let expectedIdentity = try #require(repairedIdentity.withLock { $0 })
+                #expect(expectedTarget.lastPathComponent == repairedEtag)
+                #expect(snapshot.resolvingSymlinksInPath() == expectedTarget)
+                #expect(InworldAssetStore.fileIdentity(snapshot) == expectedIdentity)
+                #expect(store.status(of: checkpoint) == .installed)
+
+                // 3. A broken symlink at the snapshot path (`ENOENT` on `stat`) is treated as missing and repaired.
+                let freshStore = server.makeStore(root: root, markers: "broken-link-markers")
+                try FileManager.default.removeItem(at: snapshot)
+                try FileManager.default.createSymbolicLink(
+                    at: snapshot,
+                    withDestinationURL: root.appending(path: "missing-target")
+                )
+                _ = try await freshStore.install(checkpoint)
+                #expect(freshStore.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
+            }
+        }
+
         /// Asset verification bounds reads to the pinned length, catches growing files with the EOF probe,
         /// and rejects a writerless FIFO without blocking (isolated in a child process with a timeout).
         @Test func verificationBoundsGrowingFileReadAndRejectsFIFOInChildProcess() async throws {
