@@ -142,8 +142,11 @@
 
         let cache: HubCache
         let markerDirectory: URL
-        private let client: HubClient
+        /// Cache-free client used to download to a verified private file and bypass rejected shared cache entries.
+        private let directClient: HubClient
         private let installations = Mutex<[String: Installation]>([:])
+        /// Identities rejected by verification in this store, so a retry bypasses the rejected snapshot entry.
+        private let rejectedIdentities = Mutex<[String: FileIdentity]>([:])
         /// Runs verification, which blocks its thread.
         let files = BlockingFileWork(label: "AnySoundIsolator.InworldAssetStore")
 
@@ -165,7 +168,7 @@
             let cache = HubCache(cacheDirectory: cacheDirectory)
             self.cache = cache
             self.markerDirectory = markerDirectory.standardizedFileURL
-            client = HubClient(session: session, host: host, tokenProvider: .none, cache: cache)
+            directClient = HubClient(session: session, host: host, tokenProvider: .none, cache: nil)
         }
 
         /// The location of a checkpoint's file in the cache, whether or not the file is there.
@@ -220,7 +223,9 @@
         ///
         /// A checkpoint that is already installed returns without network access or digest computation.
         /// A file that another tool put in the cache is verified and not downloaded again.
-        /// A file that fails verification is removed, so that a later installation downloads it again.
+        /// Shared snapshot entries that fail verification are left intact so concurrent cache writers are never raced;
+        /// a subsequent installation bypasses the rejected entry, downloads to a private temporary file,
+        /// verifies it before touching the cache, and replaces the cache entry on success.
         ///
         /// - Returns: The location of the file in the cache.
         /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)``, a download error,
@@ -239,17 +244,63 @@
                 let marker = markerURL(for: checkpoint)
                 try? FileManager.default.removeItem(at: marker)
                 progress.completedUnitCount = 0
+
+                let storeKey = key(for: checkpoint)
+                if let existing = Self.fileIdentity(file),
+                    rejectedIdentities.withLock({ $0[storeKey] != existing })
+                {
+                    // Verify an already-cached file without a network request unless this exact file was already rejected.
+                    try await verifyAndRecord(checkpoint)
+                    progress.completedUnitCount = checkpoint.size
+                    return file
+                }
+
+                // Cache miss, broken symlink, or retry after a rejected entry: download to a private temporary file
+                // and verify before modifying the shared Hugging Face cache.
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appending(path: "AnySoundIsolator-download-\(UUID().uuidString).tmp")
+                defer { try? FileManager.default.removeItem(at: tempURL) }
                 do {
-                    // A file in the cache at the pinned revision returns without a request.
-                    _ = try await client.downloadFile(
+                    _ = try await directClient.downloadFile(
                         at: checkpoint.path,
                         from: Self.repo(checkpoint),
+                        to: tempURL,
+                        kind: .model,
                         revision: checkpoint.revision,
                         progress: progress
                     )
                 } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
                     throw CancellationError()
                 }
+                try Task.checkCancellation()
+                try await files.run {
+                    _ = try Self.verifyFile(at: tempURL, against: checkpoint)
+                }
+                try Task.checkCancellation()
+
+                // If a corrupt blob already occupies `blobs/<sha256>`, remove it under the blob lock so
+                // `cache.storeFile` writes the verified download instead of keeping the corrupt blob.
+                let expectedBlob = blobURL(for: checkpoint)
+                if FileManager.default.fileExists(atPath: expectedBlob.path) {
+                    try await files.run { [self] in
+                        guard let lockFD = Self.tryAcquireCacheLock(for: expectedBlob, in: cache) else { return }
+                        defer {
+                            flock(lockFD, LOCK_UN)
+                            close(lockFD)
+                        }
+                        if (try? Self.verifyFile(at: expectedBlob, against: checkpoint)) == nil {
+                            try? FileManager.default.removeItem(at: expectedBlob)
+                        }
+                    }
+                }
+                try await cache.storeFile(
+                    at: tempURL,
+                    repo: Self.repo(checkpoint),
+                    kind: .model,
+                    revision: checkpoint.revision,
+                    filename: checkpoint.path,
+                    etag: checkpoint.sha256
+                )
                 try Task.checkCancellation()
                 try await verifyAndRecord(checkpoint)
                 progress.completedUnitCount = checkpoint.size
@@ -274,6 +325,7 @@
                 // Verify the pinned location, not the returned one,
                 // so that a response for another commit cannot satisfy the checkpoint.
                 let identity = try verify(checkpoint, beforeDiscard: beforeDiscard)
+                rejectedIdentities.withLock { $0[key(for: checkpoint)] = nil }
                 try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
                 let record = VerificationMarker(
                     checkpoint: checkpoint,
@@ -284,8 +336,40 @@
             }
         }
 
-        /// Checks the size and the SHA-256 digest of the file in the cache,
-        /// and removes the file when either is wrong.
+        /// Verifies a standalone file's size and SHA-256 digest against `checkpoint`.
+        private static func verifyFile(at file: URL, against checkpoint: InworldCheckpoint) throws -> FileIdentity {
+            guard Self.fileIdentity(file) != nil, let reader = try? FileHandle(forReadingFrom: file),
+                let identity = Self.fileIdentity(descriptor: reader.fileDescriptor)
+            else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The model file \(checkpoint.path) could not be opened for verification."
+                )
+            }
+            defer { try? reader.close() }
+            guard identity.size == checkpoint.size else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The model file \(checkpoint.path) failed verification: "
+                        + "expected \(checkpoint.size) bytes, received \(identity.size) bytes."
+                )
+            }
+            let digest = try Self.sha256(of: reader)
+            guard Self.fileIdentity(descriptor: reader.fileDescriptor) == identity,
+                Self.fileIdentity(file) == identity
+            else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The model file \(checkpoint.path) changed while it was verified."
+                )
+            }
+            guard digest == checkpoint.sha256 else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The model file \(checkpoint.path) failed verification: "
+                        + "expected SHA-256 \(checkpoint.sha256), received \(digest)."
+                )
+            }
+            return identity
+        }
+
+        /// Checks the size and the SHA-256 digest of the file in the cache.
         ///
         /// The identity comes from the open file that is hashed, before and after the digest,
         /// and the location must still name that file afterward.
@@ -298,8 +382,9 @@
         ) throws -> FileIdentity {
             let file = fileURL(for: checkpoint)
             func reject(_ reason: String, identity: FileIdentity) -> SoundIsolationError {
+                rejectedIdentities.withLock { $0[key(for: checkpoint)] = identity }
                 beforeDiscard?()
-                discard(file, of: checkpoint, rejectedIdentity: identity)
+                discardBlob(referencedBy: file, of: checkpoint, rejectedIdentity: identity)
                 return .assetVerificationFailed("The model file \(checkpoint.path) failed verification: \(reason)")
             }
             guard Self.fileIdentity(file) != nil, let reader = try? FileHandle(forReadingFrom: file),
@@ -327,32 +412,42 @@
             return identity
         }
 
-        /// Coordinates with Hugging Face cache writers through the cache's `.locks` file before removing
-        /// a rejected snapshot entry and blob. Leaves entries alone if another writer holds the lock
-        /// or if the path no longer resolves to the rejected identity.
-        private func discard(_ file: URL, of checkpoint: InworldCheckpoint, rejectedIdentity: FileIdentity) {
-            let blobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model).resolvingSymlinksInPath()
-            let initialTarget = file.resolvingSymlinksInPath()
-            let lockTarget =
-                initialTarget.deletingLastPathComponent().path == blobs.path ? initialTarget : file
-            guard let lockFD = Self.tryAcquireCacheLock(for: lockTarget, in: cache) else {
-                // Another cache writer currently holds the lock; leave the entry rather than racing with it.
+        /// The cache-relative (unresolved) blob path for a checkpoint's expected SHA-256 digest.
+        ///
+        /// Passing this unresolved path to `HubCache.lockPath(for:)` ensures the lock stays under
+        /// `<cacheDirectory>/.locks/...` even when `cacheDirectory` itself contains a symbolic link.
+        func blobURL(for checkpoint: InworldCheckpoint) -> URL {
+            cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model)
+                .appendingPathComponent(checkpoint.sha256)
+        }
+
+        /// Removes a corrupt blob at `blobs/<checkpoint.sha256>` under the Hugging Face cache's blob lock,
+        /// leaving shared snapshot entries untouched because `HubCache` replaces snapshots outside any lock.
+        private func discardBlob(
+            referencedBy file: URL,
+            of checkpoint: InworldCheckpoint,
+            rejectedIdentity: FileIdentity
+        ) {
+            let resolvedBlobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model)
+                .resolvingSymlinksInPath()
+            let resolvedTarget = file.resolvingSymlinksInPath()
+            guard resolvedTarget.deletingLastPathComponent().path == resolvedBlobs.path,
+                resolvedTarget.lastPathComponent == checkpoint.sha256
+            else {
+                return
+            }
+            let unResolvedBlob = blobURL(for: checkpoint)
+            guard let lockFD = Self.tryAcquireCacheLock(for: unResolvedBlob, in: cache) else {
+                // Another cache writer currently holds the blob lock; leave it untouched.
                 return
             }
             defer {
                 flock(lockFD, LOCK_UN)
                 close(lockFD)
             }
-            // Re-check identities while holding the cache lock so a replacement made before the lock is kept.
-            guard Self.fileIdentity(file) == rejectedIdentity else { return }
-            let target = file.resolvingSymlinksInPath()
-            try? FileManager.default.removeItem(at: file)
-            if target.deletingLastPathComponent().path == blobs.path,
-                target.lastPathComponent == checkpoint.sha256,
-                Self.fileIdentity(target) == rejectedIdentity
-            {
-                try? FileManager.default.removeItem(at: target)
-            }
+            // Re-check blob identity under the lock so a replacement written before lock acquisition is kept.
+            guard Self.fileIdentity(unResolvedBlob) == rejectedIdentity else { return }
+            try? FileManager.default.removeItem(at: unResolvedBlob)
         }
 
         /// Acquires a non-blocking exclusive `flock` on the Hugging Face cache's `.locks` file for `path`.
