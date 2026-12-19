@@ -257,7 +257,7 @@
             nonemptyRanges.sort { lhs, rhs in
                 lhs.start != rhs.start ? lhs.start < rhs.start : lhs.end < rhs.end
             }
-            for index in 1 ..< nonemptyRanges.count {
+            for index in nonemptyRanges.indices.dropFirst() {
                 let previous = nonemptyRanges[index - 1]
                 let current = nonemptyRanges[index]
                 guard previous.end <= current.start else {

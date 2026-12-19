@@ -803,6 +803,29 @@
             )
             try InworldRuntime.validateSafetensors(data: disjointAndEmpty, name: "valid.safetensors")
 
+            // 2b. Headers with zero nonempty tensor ranges (all-empty tensors or `{}`) must not trap.
+            let allEmptyTensors = makeSafetensors(
+                headerJSON: """
+                    {"empty1":{"dtype":"F32","shape":[0],"data_offsets":[0,0]},"empty2":{"dtype":"F32","shape":[0],"data_offsets":[0,0]}}
+                    """,
+                payloadByteCount: 0
+            )
+            try InworldRuntime.validateSafetensors(data: allEmptyTensors, name: "all-empty.safetensors")
+
+            try await withTemporaryDirectory { directory in
+                let emptyObject = makeSafetensors(headerJSON: "{}", payloadByteCount: 0)
+                let emptyFile = directory.appending(path: "empty-header.safetensors")
+                try emptyObject.write(to: emptyFile)
+                let emptyModel = InworldSoundIsolationModel(assets: .file(emptyFile))
+                await #expect {
+                    _ = try await emptyModel.makeExecutor(
+                        for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                    )
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
+                }
+            }
+
             // 3. A header of 100,000,000 bytes or more is rejected before copying or parsing JSON.
             var hugeLength = InworldRuntime.maximumSafetensorsHeaderByteCount.littleEndian
             var hugeHeader = Data(bytes: &hugeLength, count: 8)
