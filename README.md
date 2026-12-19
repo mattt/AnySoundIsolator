@@ -281,8 +281,10 @@ Call `downloadAndInstall()` to fetch the pinned revision,
 verify its size and SHA-256 digest, and record verification.
 It verifies a valid existing cached file without downloading it again.
 If a cached file has a confirmed size or digest mismatch,
-installation downloads a verified replacement;
-if the file changes while it is verified, installation throws without replacing it.
+installation removes it, downloads the file again, and verifies it.
+If another process has replaced the file in the meantime, installation verifies and uses that file.
+If the file changes while it is verified, or another process is writing it,
+installation throws and removes nothing.
 
 Other tools can share the Hugging Face cache.
 Set `HF_HUB_CACHE` to choose the cache directory.

@@ -68,7 +68,12 @@ public struct SoundIsolationError: Error, Sendable, CustomStringConvertible, Loc
         /// The model's assets are absent or still installing; install them before isolating sound.
         public static let assetsUnavailable = Kind("Assets unavailable")
 
-        /// A downloaded or cached asset file does not match its expected size, digest, or identity.
+        /// An asset file failed verification.
+        ///
+        /// Either the file does not match its expected size or digest,
+        /// or the check could not finish: the file is absent, is not a regular file,
+        /// or changed while it was read. The message says which.
+        /// A file whose check could not finish is left as it is.
         public static let assetVerificationFailed = Kind("Asset verification failed")
 
         /// The audio cannot be read, contains nonfinite samples, or changed format during a stream.
@@ -168,7 +173,8 @@ extension SoundIsolationError {
         SoundIsolationError(kind: .assetsUnavailable, message: message)
     }
 
-    /// A downloaded or cached file does not match its expected size, digest, or identity.
+    /// An asset file does not match its expected size or digest,
+    /// or its check could not finish: the file is absent, is not a regular file, or changed while it was read.
     public static func assetVerificationFailed(_ message: String) -> SoundIsolationError {
         SoundIsolationError(kind: .assetVerificationFailed, message: message)
     }
