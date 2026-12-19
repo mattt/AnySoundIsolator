@@ -72,6 +72,9 @@
     /// The runtime is isolated to ``InworldDevice``,
     /// so loading and rendering run on its thread, and the streams that share a runtime render in turn.
     @InworldDevice final class InworldRuntime {
+        /// Evaluates a batch of lazy tensor arrays; tests replace this to inject evaluation errors.
+        typealias TensorEvaluator = @Sendable ([MLXArray]) throws -> Void
+
         /// Maximum checkpoint file size the runtime reads into memory (1 GiB).
         ///
         /// The released offline checkpoint is 256 MB; this bound prevents unbounded allocation
@@ -443,6 +446,7 @@
             contentsOf url: URL,
             expectedIdentity: InworldAssetStore.FileIdentity? = nil,
             beforeWaiting: (@Sendable () async -> Void)? = nil,
+            evaluate: TensorEvaluator? = nil,
             load: (@Sendable (URL) async throws -> InworldRuntime)? = nil
         ) async throws -> InworldRuntime {
             let key = key(for: url)
@@ -503,7 +507,7 @@
                     let data = try await Self.files.run {
                         try Self.readVerifiedData(from: url, matching: identity)
                     }
-                    runtime = try await Self.load(data: data, name: url.lastPathComponent)
+                    runtime = try await Self.load(data: data, name: url.lastPathComponent, evaluate: evaluate)
                 }
                 entries.withLock { $0[key]?.runtime = runtime }
                 return runtime
@@ -511,8 +515,15 @@
         }
 
         /// Loads a checkpoint from verified bytes on ``InworldDevice``.
-        private nonisolated static func load(data: Data, name: String) async throws -> InworldRuntime {
-            try await InworldRuntime(data: data, name: name)
+        private nonisolated static func load(
+            data: Data,
+            name: String,
+            evaluate: TensorEvaluator? = nil
+        ) async throws -> InworldRuntime {
+            if let evaluate {
+                return try await InworldRuntime(data: data, name: name, evaluate: evaluate)
+            }
+            return try await InworldRuntime(data: data, name: name)
         }
 
         /// The number of entries in the table for the location of a file, for tests.

@@ -252,13 +252,14 @@
         ///   when the model does not isolate the sound, or ``SoundIsolationError/Kind/unsupportedCheckpoint``
         ///   when the file is not the offline checkpoint.
         public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
-            try await makeExecutor(for: request, afterVerifyIdentity: nil)
+            try await makeExecutor(for: request, afterVerifyIdentity: nil, evaluate: nil)
         }
 
-        /// Internal entry point with a test hook run between verified-identity lookup and runtime loading.
+        /// Internal entry point with test hooks for verified-identity swap and tensor evaluation errors.
         func makeExecutor(
             for request: SoundIsolationRequest,
-            afterVerifyIdentity: (@Sendable () -> Void)?
+            afterVerifyIdentity: (@Sendable () -> Void)? = nil,
+            evaluate: InworldRuntime.TensorEvaluator? = nil
         ) async throws -> any SoundIsolationExecutor {
             // The isolator checks the request before it asks; a direct caller may not.
             try request.validate(for: capabilities)
@@ -289,7 +290,11 @@
             afterVerifyIdentity?()
             try Task.checkCancellation()
             do {
-                let runtime = try await InworldRuntime.shared(contentsOf: file, expectedIdentity: expectedIdentity)
+                let runtime = try await InworldRuntime.shared(
+                    contentsOf: file,
+                    expectedIdentity: expectedIdentity,
+                    evaluate: evaluate
+                )
                 return InworldSoundIsolationExecutor(runtime: runtime)
             } catch {
                 throw isolationError(error)

@@ -671,24 +671,30 @@
                     (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
                 }
 
-                // 5. An evaluation error during tensor materialization throws and wraps as `backendFailure`.
+                // 5. An evaluation error during tensor materialization injected through `makeExecutor(for:)`
+                // is wrapped in `.backendFailure` with the original underlying error preserved.
                 struct EvaluationFailure: Error {}
+                let evalFailCheckpoint = directory.appending(path: "eval-fail.safetensors")
+                try fullBytes.write(to: evalFailCheckpoint)
+                let evalFailModel = InworldSoundIsolationModel(assets: .file(evalFailCheckpoint))
                 await #expect {
-                    _ = try await InworldRuntime(data: fullBytes, name: "small.safetensors") { _ in
-                        throw EvaluationFailure()
-                    }
+                    _ = try await evalFailModel.makeExecutor(
+                        for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1),
+                        evaluate: { _ in throw EvaluationFailure() }
+                    )
                 } throws: { error in
-                    error is EvaluationFailure
+                    guard let error = error as? SoundIsolationError, error.kind == .backendFailure else {
+                        return false
+                    }
+                    return error.underlyingError is EvaluationFailure
                 }
-                let wrapped = try #require(isolationError(EvaluationFailure()) as? SoundIsolationError)
-                #expect(wrapped.kind == .backendFailure)
-                #expect(wrapped.underlyingError is EvaluationFailure)
             }
         }
 
-        /// Checkpoint reading enforces the documented size limit before allocation, stops at the expected length
-        /// if a file grows, and opens with `O_NONBLOCK` so a swap to a FIFO cannot hang.
-        @Test func checkpointReadBoundsSparseGrowingAndFIFOSwaps() async throws {
+        /// Checkpoint reading enforces the documented size limit before allocation and stops at the expected length
+        /// with a growth error when a file grows after the first descriptor check.
+        /// (Writerless FIFO rejection is verified in an isolated child process in `InworldAssetTests`.)
+        @Test func checkpointReadBoundsSparseAndGrowingFiles() async throws {
             try await withTemporaryDirectory { directory in
                 // 1. A huge sparse file exceeding `maximumCheckpointByteCount` fails before allocation.
                 let sparse = directory.appending(path: "sparse.safetensors")
@@ -706,41 +712,28 @@
                     (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
                 }
 
-                // 2. A file that grows after open is refused without reading past the expected length.
+                // 2. Appending after the first descriptor check passes triggers the bounded-read EOF growth error.
                 let growing = directory.appending(path: "growing.safetensors")
                 try Data(repeating: 3, count: 64).write(to: growing)
                 let growingIdentity = try #require(InworldAssetStore.fileIdentity(growing))
                 #expect {
-                    _ = try InworldRuntime.readVerifiedData(from: growing, matching: growingIdentity) {
-                        if let handle = try? FileHandle(forUpdating: growing) {
-                            _ = try? handle.seekToEnd()
-                            try? handle.write(contentsOf: Data(repeating: 4, count: 32))
-                            try? handle.close()
+                    _ = try InworldRuntime.readVerifiedData(
+                        from: growing,
+                        matching: growingIdentity,
+                        afterFirstCheck: {
+                            if let handle = try? FileHandle(forUpdating: growing) {
+                                _ = try? handle.seekToEnd()
+                                try? handle.write(contentsOf: Data(repeating: 4, count: 32))
+                                try? handle.close()
+                            }
                         }
+                    )
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .assetVerificationFailed else {
+                        return false
                     }
-                } throws: { error in
-                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                    return error.message.contains("grew while it was read")
                 }
-
-                // 3. Swapping a checkpoint symlink to a FIFO with no writer fails promptly instead of blocking.
-                let regular = directory.appending(path: "regular.safetensors")
-                try Data(repeating: 5, count: 64).write(to: regular)
-                let fifo = directory.appending(path: "pipe.fifo")
-                #expect(mkfifo(fifo.path, 0o600) == 0)
-                let link = directory.appending(path: "link.safetensors")
-                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: regular)
-                let regularIdentity = try #require(InworldAssetStore.fileIdentity(link))
-
-                try FileManager.default.removeItem(at: link)
-                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fifo)
-                let clock = ContinuousClock()
-                let started = clock.now
-                #expect {
-                    _ = try InworldRuntime.readVerifiedData(from: link, matching: regularIdentity)
-                } throws: { error in
-                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
-                }
-                #expect(clock.now - started < .seconds(2))
             }
         }
 

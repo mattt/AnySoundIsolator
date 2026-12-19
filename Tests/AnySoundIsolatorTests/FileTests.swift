@@ -816,11 +816,21 @@ import Testing
         let replacementFile = directory.appending(path: "replacement.wav")
         try TestAudio.write([replacement], to: replacementFile, sampleRate: 44_100)
 
+        let replacementError = Mutex<(any Error)?>(nil)
+        let didReplace = Mutex(false)
         let isolator = SoundIsolator(model: StandInModel(gain: 1))
         try await isolator.isolate(contentsOf: source, to: voice) {
             // Atomically replace `source` on disk after header validation and before block reading.
-            _ = try? FileManager.default.replaceItemAt(source, withItemAt: replacementFile)
+            do {
+                _ = try FileManager.default.replaceItemAt(source, withItemAt: replacementFile)
+                didReplace.withLock { $0 = true }
+            } catch {
+                replacementError.withLock { $0 = error }
+            }
         }
+        #expect(replacementError.withLock { $0 } == nil)
+        #expect(didReplace.withLock { $0 })
+        #expect(try await TestAudio.read(source) == [replacement])
         #expect(try await TestAudio.read(voice) == [original])
     }
 
