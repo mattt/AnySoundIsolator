@@ -203,8 +203,7 @@
                 #expect(try Data(contentsOf: snapshot) == data)
                 #expect(!FileManager.default.fileExists(atPath: blob.appendingPathExtension("lock").path))
 
-                // 3. A newly placed corrupt entry is rejected without downloading on the first `install`,
-                // and retrying `install` bypasses the rejected entry, downloads valid bytes, and recovers.
+                // 3. A fresh store over the same cache recovers from a newly placed corrupt entry in one `install`.
                 var corrupt2 = data
                 corrupt2[1] ^= 0xAA
                 let badEtag2 = InworldFixture.sha256(corrupt2)
@@ -216,16 +215,62 @@
                     filename: checkpoint.path,
                     etag: badEtag2
                 )
-                let requestsBefore = server.requests.count
+                let freshStore = InworldAssetStore(
+                    cacheDirectory: symlinkHub,
+                    markerDirectory: root.appending(path: "verified"),
+                    session: URLSession(configuration: configuration),
+                    host: URL(string: "https://\(server.host)")!
+                )
+                try await freshStore.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 1)
+                #expect(freshStore.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
+            }
+        }
+
+        /// A fresh store (as in a new `silence prepare` CLI process) recovers in one `install` call from both
+        /// a rejected misdirected snapshot symlink and a corrupt regular file at the snapshot path.
+        @Test func freshStoreRecoversFromRejectedSnapshotInSingleInstall() async throws {
+            try await withTemporaryDirectory { root in
+                var corrupt = data
+                corrupt[0] ^= 0xFF
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let repo = Repo.ID(namespace: "example", name: "voice-isolator-test")
+                let server = StubModelServer(files: [InworldFixture.path: data])
+
+                // 1. First store rejects a misdirected snapshot link pointing to a corrupt blob.
+                let firstStore = server.makeStore(root: root)
+                try await firstStore.cache.storeData(
+                    corrupt,
+                    repo: repo,
+                    kind: .model,
+                    revision: checkpoint.revision,
+                    filename: checkpoint.path,
+                    etag: InworldFixture.sha256(corrupt)
+                )
                 await #expect {
-                    try await store.install(checkpoint)
+                    try await firstStore.verifyAndRecord(checkpoint)
                 } throws: { error in
                     (error as? SoundIsolationError)?.kind == .assetVerificationFailed
                 }
-                #expect(server.requests.count == requestsBefore)
-                try await store.install(checkpoint)
+                let snapshot = firstStore.fileURL(for: checkpoint)
+                #expect(FileManager.default.fileExists(atPath: snapshot.path))
+
+                // A brand-new store over the same cache repairs the rejected snapshot in a single `install`.
+                let secondStore = server.makeStore(root: root)
+                try await secondStore.install(checkpoint)
                 #expect(server.downloadCount(of: checkpoint.path) == 1)
-                #expect(store.status(of: checkpoint) == .installed)
+                #expect(secondStore.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
+
+                // 2. Replace the snapshot with a corrupt regular file; a third fresh store recovers in one `install`.
+                try FileManager.default.removeItem(at: snapshot)
+                try corrupt.write(to: snapshot)
+                let thirdStore = server.makeStore(root: root)
+                #expect(thirdStore.status(of: checkpoint) == .missing)
+                try await thirdStore.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 2)
+                #expect(thirdStore.status(of: checkpoint) == .installed)
                 #expect(try Data(contentsOf: snapshot) == data)
             }
         }
@@ -327,15 +372,20 @@
                 #expect(after.changed != before.changed)
                 #expect(store.status(of: checkpoint) == .missing)
 
-                // The next installation computes the digest again and refuses the edited file.
+                // Verification refuses the edited file without a network request, and `install` repairs it.
                 let requests = server.requests.count
                 await #expect {
-                    try await store.install(checkpoint)
+                    try await store.verifyAndRecord(checkpoint)
                 } throws: { error in
                     (error as? SoundIsolationError)?.kind == .assetVerificationFailed
                 }
                 #expect(server.requests.count == requests)
                 #expect(store.status(of: checkpoint) == .missing)
+
+                try await store.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 2)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: store.fileURL(for: checkpoint)) == data)
             }
         }
 

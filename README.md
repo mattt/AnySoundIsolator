@@ -279,7 +279,8 @@ from [`inworld/voice-isolator`](https://huggingface.co/inworld/voice-isolator).
 It throws if the hardware cannot run the model or a file you supply is missing.
 Call `downloadAndInstall()` to fetch the pinned revision,
 verify its size and SHA-256 digest, and record verification.
-It verifies an existing cached file without downloading it again.
+It verifies a valid existing cached file without downloading it again,
+and downloads a verified replacement if a cached file fails verification.
 
 Other tools can share the Hugging Face cache.
 Set `HF_HUB_CACHE` to choose the cache directory.

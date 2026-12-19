@@ -8,7 +8,8 @@ struct Prepare: CancellableCommand {
         discussion: """
             The system model needs no files. \
             The inworld model needs one file of 256 MB, which goes into the Hugging Face cache. \
-            A file that is already in the cache is verified and not downloaded again.
+            A valid file that is already in the cache is verified and not downloaded again; \
+            a cached file that fails verification is replaced with a fresh download.
             """
     )
 

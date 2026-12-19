@@ -142,11 +142,9 @@
 
         let cache: HubCache
         let markerDirectory: URL
-        /// Cache-free client used to download to a verified private file and bypass rejected shared cache entries.
+        /// Cache-free client used to download to a verified private file and replace corrupt shared cache entries.
         private let directClient: HubClient
         private let installations = Mutex<[String: Installation]>([:])
-        /// Identities rejected by verification in this store, so a retry bypasses the rejected snapshot entry.
-        private let rejectedIdentities = Mutex<[String: FileIdentity]>([:])
         /// Runs verification, which blocks its thread.
         let files = BlockingFileWork(label: "AnySoundIsolator.InworldAssetStore")
 
@@ -219,13 +217,13 @@
             installation(for: checkpoint).progress
         }
 
-        /// Downloads the file unless it is in the cache, verifies it, and records it as verified.
+        /// Downloads the file unless a valid copy is in the cache, verifies it, and records it as verified.
         ///
         /// A checkpoint that is already installed returns without network access or digest computation.
-        /// A file that another tool put in the cache is verified and not downloaded again.
-        /// Shared snapshot entries that fail verification are left intact so concurrent cache writers are never raced;
-        /// a subsequent installation bypasses the rejected entry, downloads to a private temporary file,
-        /// verifies it before touching the cache, and replaces the cache entry on success.
+        /// A valid file that another tool put in the cache is verified and not downloaded again.
+        /// If an existing cached file fails verification with a confirmed size or digest mismatch,
+        /// the same installation downloads a verified replacement into a private temporary file and
+        /// publishes it to the cache, so a fresh store or CLI invocation recovers in one run.
         ///
         /// - Returns: The location of the file in the cache.
         /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)``, a download error,
@@ -245,17 +243,25 @@
                 try? FileManager.default.removeItem(at: marker)
                 progress.completedUnitCount = 0
 
-                let storeKey = key(for: checkpoint)
-                if let existing = Self.fileIdentity(file),
-                    rejectedIdentities.withLock({ $0[storeKey] != existing })
-                {
-                    // Verify an already-cached file without a network request unless this exact file was already rejected.
-                    try await verifyAndRecord(checkpoint)
-                    progress.completedUnitCount = checkpoint.size
-                    return file
+                if Self.fileIdentity(file) != nil {
+                    // Verify an already-cached file without a network request; repair a confirmed mismatch below.
+                    let outcome = try await files.run { [self] in
+                        let outcome = try verifyCachedFile(checkpoint)
+                        switch outcome {
+                        case .valid(let identity):
+                            try recordMarker(for: checkpoint, identity: identity)
+                        case .mismatch(_, let identity):
+                            discardBlob(referencedBy: file, of: checkpoint, rejectedIdentity: identity)
+                        }
+                        return outcome
+                    }
+                    if case .valid = outcome {
+                        progress.completedUnitCount = checkpoint.size
+                        return file
+                    }
                 }
 
-                // Cache miss, broken symlink, or retry after a rejected entry: download to a private temporary file
+                // Cache miss, broken symlink, or confirmed mismatch: download to a private temporary file
                 // and verify before modifying the shared Hugging Face cache.
                 let tempURL = FileManager.default.temporaryDirectory
                     .appending(path: "AnySoundIsolator-download-\(UUID().uuidString).tmp")
@@ -308,6 +314,12 @@
             }
         }
 
+        /// Outcome of verifying a file against a pinned checkpoint.
+        private enum VerificationOutcome: Sendable {
+            case valid(FileIdentity)
+            case mismatch(reason: String, identity: FileIdentity)
+        }
+
         /// Verifies the file in the cache and writes its verification marker,
         /// on the store's file queue.
         ///
@@ -324,16 +336,28 @@
             try await files.run { [self] in
                 // Verify the pinned location, not the returned one,
                 // so that a response for another commit cannot satisfy the checkpoint.
-                let identity = try verify(checkpoint, beforeDiscard: beforeDiscard)
-                rejectedIdentities.withLock { $0[key(for: checkpoint)] = nil }
-                try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
-                let record = VerificationMarker(
-                    checkpoint: checkpoint,
-                    file: fileURL(for: checkpoint).standardizedFileURL.path,
-                    identity: identity
-                )
-                try JSONEncoder().encode(record).write(to: markerURL(for: checkpoint), options: .atomic)
+                let file = fileURL(for: checkpoint)
+                switch try verifyCachedFile(checkpoint) {
+                case .valid(let identity):
+                    try recordMarker(for: checkpoint, identity: identity)
+                case .mismatch(let reason, let identity):
+                    beforeDiscard?()
+                    discardBlob(referencedBy: file, of: checkpoint, rejectedIdentity: identity)
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The model file \(checkpoint.path) failed verification: \(reason)"
+                    )
+                }
             }
+        }
+
+        private func recordMarker(for checkpoint: InworldCheckpoint, identity: FileIdentity) throws {
+            try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
+            let record = VerificationMarker(
+                checkpoint: checkpoint,
+                file: fileURL(for: checkpoint).standardizedFileURL.path,
+                identity: identity
+            )
+            try JSONEncoder().encode(record).write(to: markerURL(for: checkpoint), options: .atomic)
         }
 
         /// Verifies a standalone file's size and SHA-256 digest against `checkpoint`.
@@ -373,20 +397,9 @@
         ///
         /// The identity comes from the open file that is hashed, before and after the digest,
         /// and the location must still name that file afterward.
-        /// A file that changes during the check is not recorded as verified.
-        ///
-        /// - Returns: The identity of the file that was hashed.
-        private func verify(
-            _ checkpoint: InworldCheckpoint,
-            beforeDiscard: (@Sendable () -> Void)? = nil
-        ) throws -> FileIdentity {
+        /// A file that changes during the check throws without classifying as a confirmed mismatch.
+        private func verifyCachedFile(_ checkpoint: InworldCheckpoint) throws -> VerificationOutcome {
             let file = fileURL(for: checkpoint)
-            func reject(_ reason: String, identity: FileIdentity) -> SoundIsolationError {
-                rejectedIdentities.withLock { $0[key(for: checkpoint)] = identity }
-                beforeDiscard?()
-                discardBlob(referencedBy: file, of: checkpoint, rejectedIdentity: identity)
-                return .assetVerificationFailed("The model file \(checkpoint.path) failed verification: \(reason)")
-            }
             guard Self.fileIdentity(file) != nil, let reader = try? FileHandle(forReadingFrom: file),
                 let identity = Self.fileIdentity(descriptor: reader.fileDescriptor)
             else {
@@ -396,7 +409,10 @@
             }
             defer { try? reader.close() }
             guard identity.size == checkpoint.size else {
-                throw reject("expected \(checkpoint.size) bytes, received \(identity.size) bytes.", identity: identity)
+                return .mismatch(
+                    reason: "expected \(checkpoint.size) bytes, received \(identity.size) bytes.",
+                    identity: identity
+                )
             }
             let digest = try Self.sha256(of: reader)
             guard Self.fileIdentity(descriptor: reader.fileDescriptor) == identity,
@@ -407,9 +423,12 @@
                 )
             }
             guard digest == checkpoint.sha256 else {
-                throw reject("expected SHA-256 \(checkpoint.sha256), received \(digest).", identity: identity)
+                return .mismatch(
+                    reason: "expected SHA-256 \(checkpoint.sha256), received \(digest).",
+                    identity: identity
+                )
             }
-            return identity
+            return .valid(identity)
         }
 
         /// The cache-relative (unresolved) blob path for a checkpoint's expected SHA-256 digest.
