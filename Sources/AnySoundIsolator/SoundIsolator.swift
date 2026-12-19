@@ -114,6 +114,7 @@ public struct SoundIsolator: Sendable {
     /// `m4a` holds AAC, which is smaller and is not exact.
     /// The source, the destination, and the background must be different files,
     /// and a destination cannot be a directory.
+    /// A destination that is a symbolic link must have the same extension, ignoring case, as the file it names.
     /// The isolator checks both destinations before it opens a file.
     ///
     /// The isolator writes each output to a temporary file in the destination's directory.

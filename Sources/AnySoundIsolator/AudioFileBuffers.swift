@@ -184,13 +184,21 @@ enum AudioFile {
     ///
     /// The location has its symbolic links resolved,
     /// so output through a link replaces the file that the link names and keeps the link.
+    /// The link and its resolved target must have the same extension, ignoring case,
+    /// so the requested output format is preserved.
     static func destination(_ url: URL) throws -> URL {
-        guard url.isFileURL, writableExtensions.contains(url.pathExtension.lowercased()) else {
+        let requestedExtension = url.pathExtension.lowercased()
+        guard url.isFileURL, writableExtensions.contains(requestedExtension) else {
             throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
         let location = url.resolvingSymlinksInPath().standardizedFileURL
+        guard location.pathExtension.lowercased() == requestedExtension else {
+            throw SoundIsolationError.unsupportedOutput(
+                "\(url.lastPathComponent) is a link to \(location.lastPathComponent), which has another extension."
+            )
+        }
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: location.path, isDirectory: &isDirectory), isDirectory.boolValue {
             throw SoundIsolationError.unsupportedOutput(

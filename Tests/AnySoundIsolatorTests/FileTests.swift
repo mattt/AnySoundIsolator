@@ -445,6 +445,49 @@ import Testing
         #expect(try Self.names(in: directory) == ["hard.wav", "source.wav", "symbolic.wav"])
     }
 
+    /// A symbolic link destination must keep the requested extension, ignoring case,
+    /// so writing through `voice.wav` cannot silently encode AAC into `clip.m4a`.
+    @Test func symbolicLinkDestinationMustMatchExtension() async throws {
+        let (directory, source, text) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let m4aTarget = directory.appending(path: "clip.m4a")
+        try text.write(to: m4aTarget)
+        let mismatchedLink = directory.appending(path: "voice.wav")
+        try FileManager.default.createSymbolicLink(at: mismatchedLink, withDestinationURL: m4aTarget)
+
+        // Rejected as primary destination.
+        await #expect {
+            try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: mismatchedLink)
+        } throws: {
+            Self.isUnsupportedOutput($0)
+        }
+        // Rejected as background destination.
+        await #expect {
+            try await SoundIsolator(model: StandInModel())
+                .isolate(contentsOf: source, to: directory.appending(path: "ok.wav"), background: mismatchedLink)
+        } throws: {
+            Self.isUnsupportedOutput($0)
+        }
+        #expect(try Data(contentsOf: m4aTarget) == text)
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "ok.wav").path))
+
+        // Same extension ignoring case succeeds and replaces the target through the link.
+        let upperTarget = directory.appending(path: "TARGET.WAV")
+        try text.write(to: upperTarget)
+        let matchingLink = directory.appending(path: "same.wav")
+        try FileManager.default.createSymbolicLink(at: matchingLink, withDestinationURL: upperTarget)
+        let bgTarget = directory.appending(path: "BG.CAF")
+        try text.write(to: bgTarget)
+        let bgLink = directory.appending(path: "bg-link.caf")
+        try FileManager.default.createSymbolicLink(at: bgLink, withDestinationURL: bgTarget)
+
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: matchingLink, background: bgLink)
+        let input = try await TestAudio.read(source)
+        #expect(try await TestAudio.read(upperTarget) == input.map { channel in channel.map { $0 * 0.5 } })
+        #expect(try await TestAudio.read(bgTarget)[0].count == input[0].count)
+    }
+
     /// Two new names that the volume treats as one name are one destination,
     /// because the second move would replace the first.
     @Test func namesThatTheVolumeTreatsAsOneAreOneFile() async throws {
