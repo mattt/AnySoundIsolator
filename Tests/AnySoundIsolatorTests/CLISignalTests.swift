@@ -23,12 +23,20 @@
             return names.filter { $0.hasPrefix(".") }.map { directory.appending(path: $0) }
         }
 
-        private static func startSilence(arguments: [String]) throws -> (
+        private static func startSilence(
+            arguments: [String],
+            extraEnvironment: [String: String] = [:]
+        ) throws -> (
             process: Process, output: Pipe, errors: Pipe, exit: AsyncStream<Void>
         ) {
             let process = Process()
             process.executableURL = silenceExecutable
             process.arguments = arguments
+            if !extraEnvironment.isEmpty {
+                var environment = ProcessInfo.processInfo.environment
+                for (key, value) in extraEnvironment { environment[key] = value }
+                process.environment = environment
+            }
             let output = Pipe()
             let errors = Pipe()
             process.standardInput = FileHandle.nullDevice
@@ -47,6 +55,35 @@
             }
             for await _ in exit {}
             watchdog.cancel()
+        }
+
+        /// A signal delivered after signal registration and before the command task starts cancels even a fast
+        /// `silence status` command without printing availability to stdout.
+        @Test(arguments: [SIGINT, SIGTERM])
+        func pendingSignalBeforeCommandStartsCancelsStatus(signal: Int32) async throws {
+            let directory = try TestAudio.temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let readyFile = directory.appending(path: "ready")
+
+            let (process, output, errors, exit) = try Self.startSilence(
+                arguments: ["status"],
+                extraEnvironment: ["SILENCE_SIGNAL_READY_FILE": readyFile.path]
+            )
+            defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+
+            try await waitUntil("signal handlers are registered", limit: .seconds(10)) {
+                FileManager.default.fileExists(atPath: readyFile.path) || !process.isRunning
+            }
+            #expect(process.isRunning)
+            kill(process.processIdentifier, signal)
+            await Self.waitForExit(of: process, exit)
+
+            #expect(process.terminationReason == .exit)
+            #expect(process.terminationStatus == 130)
+            let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(stderr == "Cancelled.\n")
+            #expect(stdout.isEmpty)
         }
 
         /// Sending SIGINT or SIGTERM as soon as staging starts cancels cleanly, prints "Cancelled.",

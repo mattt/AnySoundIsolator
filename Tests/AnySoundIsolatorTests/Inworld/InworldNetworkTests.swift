@@ -471,21 +471,50 @@
                 try InworldFixture.writeSmallCheckpoint(to: checkpoint)
                 let isolator = SoundIsolator(model: InworldSoundIsolationModel(assets: .file(checkpoint)))
 
-                // Set a custom limit above 512 MiB so we can observe acquisition and restoration.
+                // Set a custom limit above 512 MiB so we can observe both acquisition (512 MiB) and restoration.
                 let previousLimit = Memory.cacheLimit
                 let customLimit = 768 << 20
+                let activeLimit = 512 << 20
                 Memory.cacheLimit = customLimit
                 defer { Memory.cacheLimit = previousLimit }
 
-                let buffer = try TestAudio.buffer([TestAudio.voice(seconds: 0.05)])
-                var iterator = isolator.streamIsolation(of: Buffers([buffer])).makeAsyncIterator()
-                while try await iterator.next() != nil {}
-                // Keep `iterator` alive while checking that the runtime releases and restores the limit.
-                try await waitUntil("MLX cache limit is restored while completed iterator stays alive") {
+                // 1. Completed stream: observe 512 MiB mid-stream (small checkpoint chunk is 4,800 frames),
+                // then confirm restoration to `customLimit` while keeping the finished iterator alive.
+                let chunkBuffer = try TestAudio.buffer([Array(TestAudio.voice(seconds: 0.2).prefix(5_000))])
+                var completed = isolator.streamIsolation(of: Buffers([chunkBuffer, chunkBuffer])).makeAsyncIterator()
+                #expect(try await completed.next() != nil)
+                #expect(Memory.cacheLimit == activeLimit)
+                while try await completed.next() != nil {}
+                try await waitUntil("MLX cache limit is restored after completion while iterator stays alive") {
                     Memory.cacheLimit == customLimit
                 }
                 #expect(Memory.cacheLimit == customLimit)
-                withExtendedLifetime(iterator) {}
+                withExtendedLifetime(completed) {}
+
+                // 2. Failed stream: observe 512 MiB mid-stream, throw from the source, and confirm restoration
+                // while keeping the failed iterator alive.
+                struct SourceBoom: Error {}
+                let sentFirst = Mutex(false)
+                let failingSource = Buffers {
+                    let alreadySent = sentFirst.withLock { flag in
+                        let was = flag
+                        flag = true
+                        return was
+                    }
+                    if alreadySent { throw SourceBoom() }
+                    return chunkBuffer
+                }
+                var failed = isolator.streamIsolation(of: failingSource).makeAsyncIterator()
+                #expect(try await failed.next() != nil)
+                #expect(Memory.cacheLimit == activeLimit)
+                await #expect(throws: SourceBoom.self) {
+                    _ = try await failed.next()
+                }
+                try await waitUntil("MLX cache limit is restored after failure while iterator stays alive") {
+                    Memory.cacheLimit == customLimit
+                }
+                #expect(Memory.cacheLimit == customLimit)
+                withExtendedLifetime(failed) {}
             }
         }
 
@@ -537,6 +566,32 @@
                 }
                 #expect(loads.withLock { $0 } == 1)
                 withExtendedLifetime(unverified) {}
+
+                // Exercise `InworldSoundIsolationModel.makeExecutor(for:)` directly with a built-in store,
+                // swapping the snapshot file between marker verification and runtime loading.
+                let verifiedFile = directory.appending(path: "verified.safetensors")
+                try InworldFixture.writeSmallCheckpoint(to: verifiedFile)
+                let verifiedBytes = try Data(contentsOf: verifiedFile)
+                let otherFile = directory.appending(path: "other.safetensors")
+                try InworldFixture.writeSmallCheckpoint(to: otherFile)
+                let otherBytes = try Data(contentsOf: otherFile)
+
+                let server = StubModelServer(files: [InworldFixture.path: verifiedBytes])
+                let store = server.makeStore(root: directory.appending(path: "cache-root"))
+                let checkpoint = InworldFixture.checkpoint(for: verifiedBytes)
+                try await store.install(checkpoint)
+                let snapshot = store.fileURL(for: checkpoint)
+
+                let builtInModel = InworldSoundIsolationModel(assets: .builtIn, checkpoint: checkpoint, store: store)
+                let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                await #expect {
+                    _ = try await builtInModel.makeExecutor(for: request) {
+                        // Replace the verified snapshot with another file after the factory checked the marker.
+                        try? otherBytes.write(to: snapshot, options: .atomic)
+                    }
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
             }
         }
 
@@ -629,14 +684,26 @@
             try await withTemporaryDirectory { directory in
                 let checkpoint = directory.appending(path: "small.safetensors")
                 try InworldFixture.writeSmallCheckpoint(to: checkpoint)
-                let isolator = SoundIsolator(model: InworldSoundIsolationModel(assets: .file(checkpoint)))
-                var samples = TestAudio.voice(seconds: 0.1)
-                samples[100] = .nan
-                let buffer = try TestAudio.buffer([samples])
-                await #expect {
-                    _ = try await isolator.isolate(buffer)
-                } throws: { error in
-                    (error as? SoundIsolationError)?.kind == .invalidAudio
+                let model = InworldSoundIsolationModel(assets: .file(checkpoint))
+                let isolator = SoundIsolator(model: model)
+                let executor = try await model.makeExecutor(
+                    for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                )
+                for badValue in [Float.nan, .infinity, -.infinity] {
+                    var samples = TestAudio.voice(seconds: 0.1)
+                    samples[100] = badValue
+                    let buffer = try TestAudio.buffer([samples])
+                    await #expect {
+                        _ = try await isolator.isolate(buffer)
+                    } throws: { error in
+                        (error as? SoundIsolationError)?.kind == .invalidAudio
+                    }
+                    // Also send nonfinite samples directly to the Inworld executor, bypassing `Intake`.
+                    await #expect {
+                        _ = try await executor.process(try AudioSamples(channels: [samples]))
+                    } throws: { error in
+                        (error as? SoundIsolationError)?.kind == .invalidAudio
+                    }
                 }
             }
         }

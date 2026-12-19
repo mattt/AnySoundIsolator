@@ -250,6 +250,14 @@
         ///   when the model does not isolate the sound, or ``SoundIsolationError/Kind/unsupportedCheckpoint``
         ///   when the file is not the offline checkpoint.
         public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
+            try await makeExecutor(for: request, afterVerifyIdentity: nil)
+        }
+
+        /// Internal entry point with a test hook run between verified-identity lookup and runtime loading.
+        func makeExecutor(
+            for request: SoundIsolationRequest,
+            afterVerifyIdentity: (@Sendable () -> Void)?
+        ) async throws -> any SoundIsolationExecutor {
             // The isolator checks the request before it asks; a direct caller may not.
             try request.validate(for: capabilities)
             let expectedIdentity: InworldAssetStore.FileIdentity?
@@ -276,6 +284,7 @@
             #else
                 throw SoundIsolationError.unavailableModel("The Inworld model needs Apple silicon.")
             #endif
+            afterVerifyIdentity?()
             try Task.checkCancellation()
             do {
                 let runtime = try await InworldRuntime.shared(contentsOf: file, expectedIdentity: expectedIdentity)

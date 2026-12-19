@@ -327,15 +327,38 @@ import Testing
         #expect(iteratorCreations.withLock { $0 } == 0)
         #expect(sourceReads.withLock { $0 } == 0)
 
-        // An idle stream rejects the sound immediately instead of waiting for input.
+        // An idle stream rejects the sound immediately instead of waiting for input (bounded to fail promptly).
         let (idleStream, continuation) = AsyncStream<AudioInput>.makeStream()
         defer { continuation.finish() }
         let idleReads = Mutex(0)
         let countedIdle = CountedSource(base: idleStream) { idleReads.withLock { $0 += 1 } }
-        await #expect {
-            _ = try await TestAudio.collect(isolator.streamIsolation(of: countedIdle))
-        } throws: { error in
-            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        enum IdleOutcome {
+            case timedOut
+            case rejected(SoundIsolationError.Kind)
+            case unexpected(String)
+        }
+        let outcome = await withTaskGroup(of: IdleOutcome.self) { group in
+            group.addTask {
+                do {
+                    _ = try await TestAudio.collect(isolator.streamIsolation(of: countedIdle))
+                    return .unexpected("stream succeeded")
+                } catch let error as SoundIsolationError {
+                    return .rejected(error.kind)
+                } catch {
+                    return .unexpected("\(error)")
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return .timedOut
+            }
+            let first = await group.next() ?? .timedOut
+            group.cancelAll()
+            return first
+        }
+        guard case .rejected(.unsupportedSound) = outcome else {
+            Issue.record("Expected prompt unsupportedSound rejection on idle stream; got \(outcome).")
+            return
         }
         #expect(idleReads.withLock { $0 } == 0)
 
@@ -813,19 +836,21 @@ import Testing
 
     /// A completed or failed stream iterator drops its executor and source even while the iterator stays alive.
     @Test func finishedOrFailedIteratorReleasesExecutor() async throws {
+        struct Boom: Error {}
         final class WeakBox: @unchecked Sendable {
             weak var executor: StandInExecutor?
         }
         struct TrackingModel: SoundIsolationModel {
             let box: WeakBox
-            let shouldFail: Bool
+            let failAfterFrames: Int?
             var availability: Availability<Never> { .available }
 
             func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
-                struct Boom: Error {}
                 let afterProcess: (@Sendable (Int) throws -> Void)?
-                if shouldFail {
-                    afterProcess = { _ in throw Boom() }
+                if let failAfterFrames {
+                    afterProcess = { frames in
+                        if frames > failAfterFrames { throw Boom() }
+                    }
                 } else {
                     afterProcess = nil
                 }
@@ -843,23 +868,31 @@ import Testing
             }
         }
 
-        // Completed iterator kept alive.
+        // Completed iterator: observe a live executor mid-stream, then nil after draining while iterator stays alive.
         let completedBox = WeakBox()
-        let buffer = try TestAudio.buffer([Array(input.prefix(2_000))])
-        var completed = SoundIsolator(model: TrackingModel(box: completedBox, shouldFail: false))
-            .streamIsolation(of: Buffers([buffer]))
+        let chunk = try TestAudio.buffer([Array(input.prefix(1_000))])
+        var completed = SoundIsolator(model: TrackingModel(box: completedBox, failAfterFrames: nil))
+            .streamIsolation(of: Buffers([chunk, chunk]))
             .makeAsyncIterator()
+        #expect(try await completed.next() != nil)
+        #expect(completedBox.executor != nil)
         while try await completed.next() != nil {}
         #expect(completedBox.executor == nil)
         withExtendedLifetime(completed) {}
 
-        // Failed iterator kept alive.
+        // Failed iterator: observe a live executor mid-stream, assert the exact injected `Boom` cause,
+        // and confirm the executor is released while the iterator stays alive.
         let failedBox = WeakBox()
-        var failed = SoundIsolator(model: TrackingModel(box: failedBox, shouldFail: true))
-            .streamIsolation(of: Buffers([buffer]))
+        var failed = SoundIsolator(model: TrackingModel(box: failedBox, failAfterFrames: 1_000))
+            .streamIsolation(of: Buffers([chunk, chunk]))
             .makeAsyncIterator()
-        await #expect(throws: SoundIsolationError.self) {
+        #expect(try await failed.next() != nil)
+        #expect(failedBox.executor != nil)
+        await #expect {
             _ = try await failed.next()
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure else { return false }
+            return error.underlyingError is Boom
         }
         #expect(failedBox.executor == nil)
         withExtendedLifetime(failed) {}

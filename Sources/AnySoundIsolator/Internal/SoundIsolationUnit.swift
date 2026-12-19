@@ -60,6 +60,7 @@ final class SoundIsolationUnit {
     private let channelCount: Int
     private let feed: Feed
     private let output: AVAudioPCMBuffer
+    private let onDispose: (@Sendable () -> Void)?
     private var sampleTime: Float64 = 0
 
     /// The input for the render call in progress, which the render callback reads.
@@ -78,6 +79,7 @@ final class SoundIsolationUnit {
     ///     100 for the isolated sound alone, and 0 for the unprocessed input.
     ///   - makeOutputBuffer: Allocates the render output buffer. Tests inject faults here.
     ///   - initializeUnit: Initializes the audio unit. Tests inject faults here.
+    ///   - onDispose: Optional callback invoked when this specific unit instance is disposed.
     init(
         sampleRate: Double,
         channelCount: Int,
@@ -86,7 +88,8 @@ final class SoundIsolationUnit {
         makeOutputBuffer: (AVAudioFormat, AVAudioFrameCount) -> AVAudioPCMBuffer? = {
             AVAudioPCMBuffer(pcmFormat: $0, frameCapacity: $1)
         },
-        initializeUnit: (AudioUnit) -> OSStatus = { AudioUnitInitialize($0) }
+        initializeUnit: (AudioUnit) -> OSStatus = { AudioUnitInitialize($0) },
+        onDispose: (@Sendable () -> Void)? = nil
     ) throws {
         let format = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
         // Allocate the output buffer before creating the audio unit so allocation failure cannot leak a unit.
@@ -188,13 +191,14 @@ final class SoundIsolationUnit {
             )
             self.latency = Int((seconds * sampleRate).rounded())
         } catch {
-            Self.dispose(unit)
+            Self.dispose(unit, onDispose: onDispose)
             throw error
         }
         self.unit = unit
         self.channelCount = channelCount
         self.feed = feed
         self.output = output
+        self.onDispose = onDispose
         Self.counts.withLock { $0.inUse += 1 }
     }
 
@@ -269,13 +273,13 @@ final class SoundIsolationUnit {
 
     deinit {
         Self.counts.withLock { $0.inUse -= 1 }
-        Self.dispose(unit)
+        Self.dispose(unit, onDispose: onDispose)
     }
 
     /// Uninitializes and disposes of a unit on the disposal queue.
     ///
     /// The initializer also disposes of a unit that it could not set up in this way.
-    private static func dispose(_ unit: AudioUnit) {
+    private static func dispose(_ unit: AudioUnit, onDispose: (@Sendable () -> Void)? = nil) {
         // `AudioUnit` is a pointer, which is not `Sendable`.
         // The callers are `deinit` and a failed initializer, so no other code has the unit after this point,
         // and the disposal queue is its only user.
@@ -286,6 +290,7 @@ final class SoundIsolationUnit {
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
             counts.withLock { $0.inDisposal -= 1 }
+            onDispose?()
         }
     }
 

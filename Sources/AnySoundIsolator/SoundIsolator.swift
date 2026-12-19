@@ -149,6 +149,25 @@ public struct SoundIsolator: Sendable {
         options: IsolationOptions = IsolationOptions(),
         progress: Progress? = nil
     ) async throws {
+        try await isolate(
+            contentsOf: source,
+            to: destination,
+            background: background,
+            options: options,
+            progress: progress,
+            afterClose: nil
+        )
+    }
+
+    /// Internal entry point with a test hook run right after closing staged files and before replacing destinations.
+    func isolate(
+        contentsOf source: URL,
+        to destination: URL,
+        background: URL? = nil,
+        options: IsolationOptions = IsolationOptions(),
+        progress: Progress? = nil,
+        afterClose: (@Sendable () -> Void)?
+    ) async throws {
         try Task.checkCancellation()
         // Check the sound before validating or opening any file.
         try model.validateSound(sound)
@@ -204,6 +223,7 @@ public struct SoundIsolator: Sendable {
             try Task.checkCancellation()
             // Close each file before its move, so that its header is written.
             for file in staged { file.close() }
+            afterClose?()
             // Final cancellation check immediately before replacing destinations.
             try Task.checkCancellation()
             // The background moves first, so a failure of either move leaves the destination as it was.

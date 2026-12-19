@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 
 @testable import AnySoundIsolator
@@ -204,16 +205,16 @@ struct SystemSoundIsolationModelTests {
             return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
         }
 
-        // Initialization fails after creation; the created unit is disposed of and `inUse` does not grow.
-        SoundIsolationUnit.waitForDisposals()
-        let before = SoundIsolationUnit.census
+        // Initialization fails after creation; this specific unit instance is disposed of cleanly.
+        let disposedCount = Mutex(0)
         #expect {
             _ = try SoundIsolationUnit(
                 sampleRate: 48_000,
                 channelCount: 1,
                 soundType: Quality.standard.soundType,
                 wetDryMixPercent: 100,
-                initializeUnit: { _ in kAudio_MemFullError }
+                initializeUnit: { _ in kAudio_MemFullError },
+                onDispose: { disposedCount.withLock { $0 += 1 } }
             )
         } throws: { error in
             guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
@@ -223,9 +224,7 @@ struct SystemSoundIsolationModelTests {
             return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
         }
         SoundIsolationUnit.waitForDisposals()
-        let after = SoundIsolationUnit.census
-        #expect(after.inDisposal == 0)
-        #expect(after.inUse <= before.inUse)
+        #expect(disposedCount.withLock { $0 } == 1)
     }
 
     /// The executor is public, so a caller can give it audio that the isolator would never give.

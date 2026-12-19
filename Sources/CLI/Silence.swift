@@ -28,6 +28,15 @@ extension CancellableCommand {
         // Install and register signal handlers before starting work so early signals are not lost.
         let signals = await SignalHandlers.install(for: [SIGINT, SIGTERM])
         defer { signals.remove() }
+        #if DEBUG
+            if let readyPath = ProcessInfo.processInfo.environment["SILENCE_SIGNAL_READY_FILE"] {
+                FileManager.default.createFile(atPath: readyPath, contents: nil)
+                let deadline = ContinuousClock.now + .seconds(5)
+                while !signals.hasSignalled && ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }
+        #endif
         // Gate execution until `onSignal` has attached and delivered any signal that arrived during install.
         let (gateStream, gate) = AsyncStream<Void>.makeStream()
         let operation = Task {
@@ -77,6 +86,11 @@ final class SignalHandlers: Sendable {
             handlers.state.withLock { $0.sources.append(source) }
         }
         return handlers
+    }
+
+    /// Whether at least one watched signal has arrived.
+    var hasSignalled: Bool {
+        state.withLock(\.isSignalled)
     }
 
     /// Sets what runs at a signal. It runs at once when a signal has arrived already.

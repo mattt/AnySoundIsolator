@@ -402,6 +402,22 @@ import Testing
         await #expect(throws: CancellationError.self) { try await duringFinish.value }
         #expect(try Data(contentsOf: voice) == text)
         #expect(try Self.names(in: directory) == ["source.wav", "voice.wav"])
+
+        // Cancellation after `finish()` completes and staged files are closed (right before rename)
+        // prevents replacing either destination and discards temporary files.
+        try text.write(to: background)
+        let duringClose = Task {
+            try await SoundIsolator(model: StandInModel()).isolate(
+                contentsOf: source,
+                to: voice,
+                background: background,
+                afterClose: { withUnsafeCurrentTask { $0?.cancel() } }
+            )
+        }
+        await #expect(throws: CancellationError.self) { try await duringClose.value }
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Data(contentsOf: background) == text)
+        #expect(try Self.names(in: directory) == ["background.wav", "source.wav", "voice.wav"])
     }
 
     @Test func successReplacesExistingFiles() async throws {
@@ -570,6 +586,18 @@ import Testing
             } throws: { error in
                 (error as? SoundIsolationError)?.kind == .backendFailure
             }
+        }
+
+        // Pairing an unwritable WAV destination with an unsupported 96 kHz AAC background proves
+        // format validation runs before staging the first file (staging WAV would throw `backendFailure`).
+        await #expect {
+            try await isolator.isolate(
+                contentsOf: highRateSource,
+                to: readOnly.appending(path: "out.wav"),
+                background: backgroundM4A
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
         }
     }
 
@@ -866,34 +894,44 @@ import Testing
     @Test func failedFileStreamIteratorClosesSourceFile() async throws {
         let (directory, source, _) = try Self.workspace()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let resolvedSourcePath = source.resolvingSymlinksInPath().path
 
         struct EngineFailure: Error {}
+        let openedDuringProcessing = Mutex<Set<Int32>>([])
         let model = StandInModel(afterProcess: { frames in
-            if frames > 10_000 { throw EngineFailure() }
+            if frames > 10_000 {
+                let descriptors = Self.openDescriptors(forFile: source)
+                openedDuringProcessing.withLock { $0 = descriptors }
+                throw EngineFailure()
+            }
         })
         var iterator = SoundIsolator(model: model).streamIsolation(contentsOf: source).makeAsyncIterator()
         await #expect {
             while try await iterator.next() != nil {}
         } throws: { error in
-            (error as? SoundIsolationError)?.kind == .backendFailure
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure else { return false }
+            return error.underlyingError is EngineFailure
         }
 
-        // Check open file descriptors while `iterator` is still alive.
-        let isStillOpen = Self.hasOpenDescriptor(forPath: resolvedSourcePath)
-        #expect(!isStillOpen)
+        // Confirm we observed the open descriptor during processing, and that it is closed while `iterator` stays alive.
+        let activeFDs = openedDuringProcessing.withLock { $0 }
+        #expect(!activeFDs.isEmpty)
+        let remaining = Self.openDescriptors(forFile: source)
+        #expect(remaining.isDisjoint(with: activeFDs))
+        #expect(remaining.isEmpty)
         withExtendedLifetime(iterator) {}
     }
 
-    private static func hasOpenDescriptor(forPath targetPath: String) -> Bool {
-        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        for fd in Int32(3) ..< Int32(256) {
-            if fcntl(fd, F_GETPATH, &buffer) == 0 {
-                let length = buffer.firstIndex(of: 0) ?? buffer.count
-                let path = String(decoding: buffer[..<length].map(UInt8.init(bitPattern:)), as: UTF8.self)
-                if path == targetPath { return true }
+    private static func openDescriptors(forFile url: URL) -> Set<Int32> {
+        var target = stat()
+        guard stat(url.path, &target) == 0 else { return [] }
+        let limit = min(max(Int(getdtablesize()), 256), 16_384)
+        var matched: Set<Int32> = []
+        for fd in Int32(3) ..< Int32(limit) {
+            var info = stat()
+            if fstat(fd, &info) == 0, info.st_dev == target.st_dev, info.st_ino == target.st_ino {
+                matched.insert(fd)
             }
         }
-        return false
+        return matched
     }
 }
