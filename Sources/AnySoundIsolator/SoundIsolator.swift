@@ -118,8 +118,9 @@ public struct SoundIsolator: Sendable {
     /// The isolator checks both destinations before it opens a file.
     ///
     /// The isolator writes each output to a temporary file in the destination's directory.
-    /// When all the audio is written, it moves each temporary file to its destination,
-    /// which replaces an existing file there.
+    /// When all the audio is written, it closes each temporary file, checks for cancellation one final time,
+    /// and then moves each temporary file to its destination, replacing any existing file there.
+    /// Once replacement starts after that final check, it runs to completion.
     /// If isolation fails or is cancelled before that,
     /// the isolator removes the temporary files and leaves each destination as it was:
     /// an existing file keeps its content, and no new file appears.
@@ -145,6 +146,7 @@ public struct SoundIsolator: Sendable {
         options: IsolationOptions = IsolationOptions(),
         progress: Progress? = nil
     ) async throws {
+        try Task.checkCancellation()
         // Check the sound before validating or opening any file.
         try model.validateSound(sound)
         // Check every location before any file is opened or created.
@@ -181,6 +183,8 @@ public struct SoundIsolator: Sendable {
             try Task.checkCancellation()
             // Close each file before its move, so that its header is written.
             for file in staged { file.close() }
+            // Final cancellation check immediately before replacing destinations.
+            try Task.checkCancellation()
             // The background moves first, so a failure of either move leaves the destination as it was.
             for file in staged.reversed() { try file.replaceDestination() }
         } catch {

@@ -277,6 +277,7 @@
             #else
                 throw SoundIsolationError.unavailableModel("The Inworld model needs Apple silicon.")
             #endif
+            try Task.checkCancellation()
             return InworldSoundIsolationExecutor(
                 runtime: try await InworldRuntime.shared(contentsOf: file, expectedIdentity: expectedIdentity)
             )
@@ -331,7 +332,9 @@
                 var ready: [Float] = []
                 while let window = assembler.nextWindow() {
                     try Task.checkCancellation()
-                    ready += assembler.accept(await runtime.render(window))
+                    let voice = await runtime.render(window)
+                    try Task.checkCancellation()
+                    ready += assembler.accept(voice)
                 }
                 return AudioSamples(equalChannels: [ready])
             } catch {
@@ -348,9 +351,11 @@
             var voice: [Float]?
             if let window = assembler.lastWindow() {
                 voice = await runtime.render(window)
+                try Task.checkCancellation()
             }
-            let ready = assembler.finish(voice)
             await runtime.releaseBuffers()
+            try Task.checkCancellation()
+            let ready = assembler.finish(voice)
             return AudioSamples(equalChannels: [ready])
         }
 

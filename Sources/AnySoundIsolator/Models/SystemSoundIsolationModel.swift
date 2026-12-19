@@ -132,6 +132,7 @@ public struct SystemSoundIsolationModel: SoundIsolationModel {
                 "This system has no sound isolation audio unit."
             )
         }
+        try Task.checkCancellation()
         // The unit takes one or two channels. For more, the isolator applies its channel policy.
         return try SystemSoundIsolationExecutor(
             sampleRate: request.sampleRate,

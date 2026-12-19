@@ -147,6 +147,7 @@ final class SoundIsolationUnit {
                     0
                 )
             )
+            try Task.checkCancellation()
             try Self.start(sampleRate: sampleRate, channelCount: channelCount) {
                 AudioUnitInitialize(unit)
             }

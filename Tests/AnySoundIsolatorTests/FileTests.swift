@@ -378,6 +378,30 @@ import Testing
         #expect(progress.completedUnitCount > 0)
         #expect(try Data(contentsOf: voice) == text)
         #expect(try Self.names(in: directory) == ["source.wav", "voice.wav"])
+
+        // A call that is already cancelled on entry does not open or stage files.
+        let beforeStart = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await SoundIsolator(model: StandInModel())
+                .isolate(
+                    contentsOf: directory.appending(path: "missing.wav"),
+                    to: voice,
+                    background: background
+                )
+        }
+        await #expect(throws: CancellationError.self) { try await beforeStart.value }
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Self.names(in: directory) == ["source.wav", "voice.wav"])
+
+        // Cancellation during `finish()` prevents replacing either destination.
+        let cancelAtEnd = StandInModel(afterFinish: { withUnsafeCurrentTask { $0?.cancel() } })
+        let duringFinish = Task {
+            try await SoundIsolator(model: cancelAtEnd)
+                .isolate(contentsOf: source, to: voice, background: background)
+        }
+        await #expect(throws: CancellationError.self) { try await duringFinish.value }
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Self.names(in: directory) == ["source.wav", "voice.wav"])
     }
 
     @Test func successReplacesExistingFiles() async throws {

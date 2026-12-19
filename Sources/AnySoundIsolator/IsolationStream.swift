@@ -131,6 +131,8 @@ where Source.Element == AudioInput {
                         isFinished = true
                         let tail = try await pipeline?.finish() ?? []
                         releaseResources()
+                        // A zero-latency engine can return no tail after the task was cancelled in `finish()`.
+                        try Task.checkCancellation()
                         ready = tail
                     }
                 }

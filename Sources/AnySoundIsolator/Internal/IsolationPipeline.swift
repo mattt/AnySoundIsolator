@@ -129,11 +129,13 @@ actor IsolationPipeline {
         let request = SoundIsolationRequest(sound: sound, sampleRate: sampleRate, channelCount: channelCount)
         var executors: [any SoundIsolationExecutor]
         do {
+            try Task.checkCancellation()
             executors = [try await model.makeExecutor(for: request)]
             // An executor for one channel processes the average of the channels,
             // or one channel of the input, with an executor for each of the others.
             if executors[0].channelCount == 1, options.channelPolicy == .perChannel {
                 for _ in 1 ..< channelCount {
+                    try Task.checkCancellation()
                     executors.append(try await model.makeExecutor(for: request))
                 }
             }

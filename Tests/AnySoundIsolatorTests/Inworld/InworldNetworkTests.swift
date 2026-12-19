@@ -243,6 +243,52 @@
             }
         }
 
+        /// Cancellation during the last GPU render of `process(_:)` or `finish()` throws `CancellationError`
+        /// and leaves the executor's state unchanged.
+        @Test func callCancelledDuringRenderThrowsAndPreservesState() async throws {
+            let started = Mutex(false)
+            let gate = DispatchSemaphore(value: 0)
+            let blockNext = Mutex(true)
+            let runtime = await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { samples in
+                if blockNext.withLock({ $0 }) {
+                    started.withLock { $0 = true }
+                    gate.wait()
+                }
+                return samples * 0.5
+            }
+            defer { gate.signal() }
+
+            let executor = InworldSoundIsolationExecutor(runtime: runtime)
+            let piece = try AudioSamples(channels: [[1, 2, 3, 4, 5, 6, 7, 8]])
+
+            // Cancel during the only (last) window render in `process(_:)`.
+            let processTask = Task { try await executor.process(piece) }
+            try await waitUntil("process render starts") { started.withLock { $0 } }
+            processTask.cancel()
+            gate.signal()
+            await #expect(throws: CancellationError.self) { _ = try await processTask.value }
+
+            // Because `process` rolled back, feeding the same input succeeds with the full output.
+            blockNext.withLock { $0 = false }
+            let processed = try await executor.process(piece).channels[0]
+            #expect(processed == [0.5, 1, 1.5, 2, 2.5, 3])
+
+            // Now add trailing samples and cancel during `finish()`'s render.
+            _ = try await executor.process(try AudioSamples(channels: [[9, 10]]))
+            started.withLock { $0 = false }
+            blockNext.withLock { $0 = true }
+            let finishTask = Task { try await executor.finish() }
+            try await waitUntil("finish render starts") { started.withLock { $0 } }
+            finishTask.cancel()
+            gate.signal()
+            await #expect(throws: CancellationError.self) { _ = try await finishTask.value }
+
+            // `finish()` deferred its state mutation, so retrying succeeds and returns the remaining 4 frames.
+            blockNext.withLock { $0 = false }
+            let tail = try await executor.finish().channels[0]
+            #expect(tail.count == 4)
+        }
+
         /// Callers that ask for one checkpoint at the same time share one load,
         /// and they wait for it without a lock.
         @Test func callersForOneCheckpointShareOneLoad() async throws {

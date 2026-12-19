@@ -550,6 +550,49 @@ import Testing
         let model = StandInModel(afterFinish: { withUnsafeCurrentTask { $0?.cancel() } })
         let during = Task { try await SoundIsolator(model: model).isolate(try TestAudio.buffer([input])) }
         await #expect(throws: CancellationError.self) { _ = try await during.value }
+
+        // A zero-latency stream whose task is cancelled in `finish()` with no tail throws `CancellationError`,
+        // rather than ending silently with `nil`.
+        let streamDuringFinish = Task {
+            let buffer = try TestAudio.buffer([input])
+            var frames = 0
+            for try await audio in SoundIsolator(model: model).streamIsolation(of: Buffers([buffer])) {
+                frames += Int(audio.buffer.frameLength)
+            }
+            return frames
+        }
+        await #expect(throws: CancellationError.self) { _ = try await streamDuringFinish.value }
+    }
+
+    /// Cancellation during per-channel executor setup stops before creating the remaining executors.
+    @Test func cancellationDuringPerChannelSetupStopsRemainingExecutors() async throws {
+        struct CancellingModel: SoundIsolationModel {
+            let created: Counter
+            var availability: Availability<Never> { .available }
+
+            func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
+                await created.increment()
+                withUnsafeCurrentTask { $0?.cancel() }
+                return StandInExecutor(
+                    sampleRate: request.sampleRate,
+                    channelCount: 1,
+                    latency: 0,
+                    gain: 0.5,
+                    blockSize: 1,
+                    extraFrames: 0
+                )
+            }
+        }
+        let created = Counter()
+        let channels = (1 ... 4).map { TestAudio.voice(seconds: 0.1, seed: UInt64($0)) }
+        let task = Task {
+            try await SoundIsolator(model: CancellingModel(created: created)).isolate(
+                try TestAudio.buffer(channels),
+                options: IsolationOptions(channelPolicy: .perChannel)
+            )
+        }
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        #expect(await created.value == 1)
     }
 
     @Test func failureEndsTheStream() async throws {
