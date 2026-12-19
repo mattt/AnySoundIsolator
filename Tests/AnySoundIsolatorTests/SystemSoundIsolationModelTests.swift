@@ -137,11 +137,95 @@ struct SystemSoundIsolationModelTests {
         #expect(calls == 1)
 
         calls = 0
+        #expect {
+            try SoundIsolationUnit.start(sampleRate: 48_000, channelCount: 2) {
+                calls += 1
+                return kAudio_MemFullError
+            }
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
+        #expect(calls == 1)
+
+        // Stream-format setup maps explicit format refusals to `unsupportedAudioFormat`
+        // and preserves other OSStatus failures in `backendFailure`.
+        #expect {
+            try SoundIsolationUnit.checkStreamFormat(
+                status: kAudioUnitErr_FormatNotSupported,
+                sampleRate: 48_000,
+                channelCount: 2
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect {
+            try SoundIsolationUnit.checkStreamFormat(
+                status: kAudio_MemFullError,
+                sampleRate: 48_000,
+                channelCount: 2
+            )
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
+
+        calls = 0
         try SoundIsolationUnit.start(sampleRate: 48_000, channelCount: 2) {
             calls += 1
             return noErr
         }
         #expect(calls == 1)
+    }
+
+    /// Fault injection confirms that buffer allocation failure does not create or leak a unit,
+    /// and a partially created unit that fails initialization is disposed of cleanly.
+    @Test func partialUnitCreationPreservesCauseAndDisposesUnit() throws {
+        // Buffer allocation fails before creating a unit, preserving `kAudio_MemFullError`.
+        #expect {
+            _ = try SoundIsolationUnit(
+                sampleRate: 48_000,
+                channelCount: 1,
+                soundType: Quality.standard.soundType,
+                wetDryMixPercent: 100,
+                makeOutputBuffer: { _, _ in nil }
+            )
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
+
+        // Initialization fails after creation; the created unit is disposed of and `inUse` does not grow.
+        SoundIsolationUnit.waitForDisposals()
+        let before = SoundIsolationUnit.census
+        #expect {
+            _ = try SoundIsolationUnit(
+                sampleRate: 48_000,
+                channelCount: 1,
+                soundType: Quality.standard.soundType,
+                wetDryMixPercent: 100,
+                initializeUnit: { _ in kAudio_MemFullError }
+            )
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .backendFailure,
+                let underlying = error.underlyingError
+            else { return false }
+            let status = underlying as NSError
+            return status.domain == NSOSStatusErrorDomain && status.code == Int(kAudio_MemFullError)
+        }
+        SoundIsolationUnit.waitForDisposals()
+        let after = SoundIsolationUnit.census
+        #expect(after.inDisposal == 0)
+        #expect(after.inUse <= before.inUse)
     }
 
     /// The executor is public, so a caller can give it audio that the isolator would never give.

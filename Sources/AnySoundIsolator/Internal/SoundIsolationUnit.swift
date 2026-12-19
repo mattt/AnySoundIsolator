@@ -76,17 +76,51 @@ final class SoundIsolationUnit {
     ///   - soundType: A value for `kAUSoundIsolationParam_SoundToIsolate`.
     ///   - wetDryMixPercent: A value for `kAUSoundIsolationParam_WetDryMixPercent`:
     ///     100 for the isolated sound alone, and 0 for the unprocessed input.
-    init(sampleRate: Double, channelCount: Int, soundType: Int, wetDryMixPercent: Float) throws {
+    ///   - makeOutputBuffer: Allocates the render output buffer. Tests inject faults here.
+    ///   - initializeUnit: Initializes the audio unit. Tests inject faults here.
+    init(
+        sampleRate: Double,
+        channelCount: Int,
+        soundType: Int,
+        wetDryMixPercent: Float,
+        makeOutputBuffer: (AVAudioFormat, AVAudioFrameCount) -> AVAudioPCMBuffer? = {
+            AVAudioPCMBuffer(pcmFormat: $0, frameCapacity: $1)
+        },
+        initializeUnit: (AudioUnit) -> OSStatus = { AudioUnitInitialize($0) }
+    ) throws {
         let format = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
+        // Allocate the output buffer before creating the audio unit so allocation failure cannot leak a unit.
+        guard let output = makeOutputBuffer(format, AVAudioFrameCount(Self.maximumFrames)) else {
+            throw SoundIsolationError.backendFailure(
+                underlying: NSError(
+                    domain: NSOSStatusErrorDomain,
+                    code: Int(kAudio_MemFullError),
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "The render buffer for the sound isolation audio unit could not be allocated."
+                    ]
+                )
+            )
+        }
         var description = Self.componentDescription
-        var instance: AudioUnit?
-        guard let component = AudioComponentFindNext(nil, &description),
-            AudioComponentInstanceNew(component, &instance) == noErr,
-            let unit = instance,
-            let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(Self.maximumFrames))
-        else {
+        guard let component = AudioComponentFindNext(nil, &description) else {
             throw SoundIsolationError.unavailableModel(
-                "The sound isolation audio unit could not be created."
+                "This system has no sound isolation audio unit."
+            )
+        }
+        var instance: AudioUnit?
+        let createStatus = AudioComponentInstanceNew(component, &instance)
+        guard createStatus == noErr, let unit = instance else {
+            let code = createStatus != noErr ? createStatus : kAudioUnitErr_Uninitialized
+            throw SoundIsolationError.backendFailure(
+                underlying: NSError(
+                    domain: NSOSStatusErrorDomain,
+                    code: Int(code),
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "The sound isolation audio unit could not be created (status \(code))."
+                    ]
+                )
             )
         }
         let feed = Feed()
@@ -95,12 +129,7 @@ final class SoundIsolationUnit {
             let streamSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             for scope in [kAudioUnitScope_Input, kAudioUnitScope_Output] {
                 let status = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, scope, 0, &stream, streamSize)
-                guard status == noErr else {
-                    throw SoundIsolationError.unsupportedAudioFormat(
-                        "The sound isolation audio unit does not accept \(channelCount) channels "
-                            + "at \(sampleRate) Hz (stream format, status \(status))."
-                    )
-                }
+                try Self.checkStreamFormat(status: status, sampleRate: sampleRate, channelCount: channelCount)
             }
             var maximumFrames = UInt32(Self.maximumFrames)
             try Self.check(
@@ -149,7 +178,7 @@ final class SoundIsolationUnit {
             )
             try Task.checkCancellation()
             try Self.start(sampleRate: sampleRate, channelCount: channelCount) {
-                AudioUnitInitialize(unit)
+                initializeUnit(unit)
             }
             // The unit knows its latency after it is initialized with a format.
             var seconds: Float64 = 0
@@ -169,6 +198,32 @@ final class SoundIsolationUnit {
         Self.counts.withLock { $0.inUse += 1 }
     }
 
+    /// Whether an Audio Toolbox status indicates that the audio unit refused the stream format.
+    static func isFormatRefusal(_ status: OSStatus) -> Bool {
+        status == kAudioUnitErr_FormatNotSupported || status == kAudioFormatUnsupportedDataFormatError
+    }
+
+    /// Classifies the status returned when setting `kAudioUnitProperty_StreamFormat`.
+    static func checkStreamFormat(status: OSStatus, sampleRate: Double, channelCount: Int) throws {
+        guard status != noErr else { return }
+        if isFormatRefusal(status) {
+            throw SoundIsolationError.unsupportedAudioFormat(
+                "The sound isolation audio unit does not accept \(channelCount) channels "
+                    + "at \(sampleRate) Hz (stream format, status \(status))."
+            )
+        }
+        throw SoundIsolationError.backendFailure(
+            underlying: NSError(
+                domain: NSOSStatusErrorDomain,
+                code: Int(status),
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Setting the stream format on the sound isolation audio unit failed (status \(status))."
+                ]
+            )
+        )
+    }
+
     /// Initializes a unit with a closure that calls `AudioUnitInitialize`.
     ///
     /// The unit can fail to start with `kAudioUnitErr_FailedInitialization` for a format that it supports.
@@ -180,13 +235,12 @@ final class SoundIsolationUnit {
     /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unsupportedAudioFormat``
     ///   when the unit refuses the format,
     ///   or ``SoundIsolationError/Kind/backendFailure`` with the status
-    ///   when the unit fails to start for a format that it accepts.
+    ///   when the unit fails to start for another reason.
     static func start(sampleRate: Double, channelCount: Int, _ initialize: () -> OSStatus) throws {
         let status = initialize()
         guard status != noErr else { return }
-        // The messages name the step and the status,
-        // so that a refused format and a unit that failed to start are different in a report.
-        guard status == kAudioUnitErr_FailedInitialization else {
+        // Map only explicit format refusals to `unsupportedAudioFormat`; keep all other statuses as backend failures.
+        if isFormatRefusal(status) {
             throw SoundIsolationError.unsupportedAudioFormat(
                 "The sound isolation audio unit does not accept \(channelCount) channels "
                     + "at \(sampleRate) Hz (initialization, status \(status))."
