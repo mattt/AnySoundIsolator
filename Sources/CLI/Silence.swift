@@ -28,6 +28,18 @@ extension CancellableCommand {
         // Install and register signal handlers before starting work so early signals are not lost.
         let signals = await SignalHandlers.install(for: [SIGINT, SIGTERM])
         defer { signals.remove() }
+        // Gate execution until `onSignal` has attached and delivered any signal that arrived during install.
+        let (gateStream, gate) = AsyncStream<Void>.makeStream()
+        let operation = Task {
+            for await _ in gateStream {}
+            try Task.checkCancellation()
+            #if DEBUG
+                if let enteredPath = ProcessInfo.processInfo.environment["SILENCE_COMMAND_ENTERED_FILE"] {
+                    FileManager.default.createFile(atPath: enteredPath, contents: nil)
+                }
+            #endif
+            try await command.execute()
+        }
         #if DEBUG
             if let readyPath = ProcessInfo.processInfo.environment["SILENCE_SIGNAL_READY_FILE"] {
                 FileManager.default.createFile(atPath: readyPath, contents: nil)
@@ -37,13 +49,6 @@ extension CancellableCommand {
                 }
             }
         #endif
-        // Gate execution until `onSignal` has attached and delivered any signal that arrived during install.
-        let (gateStream, gate) = AsyncStream<Void>.makeStream()
-        let operation = Task {
-            for await _ in gateStream {}
-            try Task.checkCancellation()
-            try await command.execute()
-        }
         signals.onSignal { operation.cancel() }
         gate.finish()
         do {

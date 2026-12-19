@@ -57,34 +57,41 @@
             watchdog.cancel()
         }
 
-        /// A signal delivered after signal registration and before the command task starts cancels even a fast
-        /// `silence status` command without printing availability to stdout.
-        @Test(arguments: [SIGINT, SIGTERM])
-        func pendingSignalBeforeCommandStartsCancelsStatus(signal: Int32) async throws {
-            let directory = try TestAudio.temporaryDirectory()
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let readyFile = directory.appending(path: "ready")
+        #if DEBUG
+            /// A signal delivered after signal registration and before the command handler attaches cancels even a
+            /// fast `silence status` command before `command.execute()` is entered and without printing to stdout.
+            @Test(arguments: [SIGINT, SIGTERM])
+            func pendingSignalBeforeCommandStartsCancelsStatus(signal: Int32) async throws {
+                let directory = try TestAudio.temporaryDirectory()
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let readyFile = directory.appending(path: "ready")
+                let enteredFile = directory.appending(path: "entered")
 
-            let (process, output, errors, exit) = try Self.startSilence(
-                arguments: ["status"],
-                extraEnvironment: ["SILENCE_SIGNAL_READY_FILE": readyFile.path]
-            )
-            defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+                let (process, output, errors, exit) = try Self.startSilence(
+                    arguments: ["status"],
+                    extraEnvironment: [
+                        "SILENCE_SIGNAL_READY_FILE": readyFile.path,
+                        "SILENCE_COMMAND_ENTERED_FILE": enteredFile.path,
+                    ]
+                )
+                defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 
-            try await waitUntil("signal handlers are registered", limit: .seconds(25)) {
-                FileManager.default.fileExists(atPath: readyFile.path) || !process.isRunning
+                try await waitUntil("signal handlers are registered", limit: .seconds(25)) {
+                    FileManager.default.fileExists(atPath: readyFile.path) || !process.isRunning
+                }
+                try #require(process.isRunning)
+                kill(process.processIdentifier, signal)
+                await Self.waitForExit(of: process, exit)
+
+                #expect(process.terminationReason == .exit)
+                #expect(process.terminationStatus == 130)
+                let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                #expect(stderr == "Cancelled.\n")
+                #expect(stdout.isEmpty)
+                #expect(!FileManager.default.fileExists(atPath: enteredFile.path))
             }
-            #expect(process.isRunning)
-            kill(process.processIdentifier, signal)
-            await Self.waitForExit(of: process, exit)
-
-            #expect(process.terminationReason == .exit)
-            #expect(process.terminationStatus == 130)
-            let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            #expect(stderr == "Cancelled.\n")
-            #expect(stdout.isEmpty)
-        }
+        #endif
 
         /// Sending SIGINT or SIGTERM as soon as staging starts cancels cleanly, prints "Cancelled.",
         /// exits with status 130, removes temporary files, and preserves both existing destinations.
@@ -113,7 +120,7 @@
             try await waitUntil("temporary files are staged", limit: .seconds(20)) {
                 !Self.temporaryFiles(in: directory).isEmpty || !process.isRunning
             }
-            #expect(process.isRunning)
+            try #require(process.isRunning)
             kill(process.processIdentifier, signal)
             await Self.waitForExit(of: process, exit)
 
@@ -159,7 +166,7 @@
                 }
                 return hasData || !process.isRunning
             }
-            #expect(process.isRunning)
+            try #require(process.isRunning)
             kill(process.processIdentifier, signal)
             await Self.waitForExit(of: process, exit)
 
