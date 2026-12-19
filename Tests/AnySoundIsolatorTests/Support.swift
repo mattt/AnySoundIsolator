@@ -437,6 +437,7 @@ struct StandInModel: SoundIsolationModel {
     /// Frames to add to or remove from the end of the output.
     var extraFrames = 0
     var sounds: Set<SoundIsolator.Sound> = [.voice]
+    var customCapabilities: SoundIsolationCapabilities? = nil
     var failure: (any Error & Sendable)? = nil
     /// Counts the executors that the model makes.
     var executors: Counter? = nil
@@ -448,10 +449,23 @@ struct StandInModel: SoundIsolationModel {
 
     var availability: Availability<Never> { .available }
     var capabilities: SoundIsolationCapabilities {
-        SoundIsolationCapabilities(
+        if let customCapabilities { return customCapabilities }
+        let rateSupport: SoundIsolationCapabilities.SampleRateSupport
+        if let sampleRate, sampleRate.isFinite, sampleRate > 0, sampleRate <= PCM.maximumSampleRate {
+            rateSupport = .fixed(sampleRate)
+        } else {
+            rateSupport = .runtimeDetermined
+        }
+        let channelSupport: SoundIsolationCapabilities.ChannelSupport
+        if let channelCount, (1 ... PCM.maximumChannelCount).contains(channelCount) {
+            channelSupport = .exact(channelCount)
+        } else {
+            channelSupport = .runtimeDetermined
+        }
+        return SoundIsolationCapabilities(
             sounds: sounds,
-            nativeSampleRates: sampleRate.map { .fixed($0) } ?? .any,
-            nativeChannels: channelCount.map { .exact($0) } ?? .any
+            nativeSampleRates: rateSupport,
+            nativeChannels: channelSupport
         )
     }
 

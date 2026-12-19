@@ -250,9 +250,8 @@
         ///   when the model does not isolate the sound, or ``SoundIsolationError/Kind/unsupportedCheckpoint``
         ///   when the file is not the offline checkpoint.
         public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
-            // The isolator checks the sound and format before it asks; a direct caller may not.
-            try validateSound(request.sound)
-            try PCM.validateFormat(sampleRate: request.sampleRate, channelCount: request.channelCount)
+            // The isolator checks the request before it asks; a direct caller may not.
+            try request.validate(for: capabilities)
             let expectedIdentity: InworldAssetStore.FileIdentity?
             #if arch(arm64)
                 switch assets.storage {

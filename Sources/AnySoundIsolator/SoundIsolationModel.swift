@@ -28,7 +28,8 @@ public protocol SoundIsolationModel: Sendable {
 
     /// The sounds, native audio format rules, and automatic conversions that the model supports.
     ///
-    /// The default accepts voice at any valid format, with resampling and channel policy conversions.
+    /// The default accepts voice, leaves native sample rates and channels to be determined at run time,
+    /// and enables automatic resampling and channel policy conversions.
     var capabilities: SoundIsolationCapabilities { get }
 
     /// Returns a request that installs the model's assets,
@@ -57,7 +58,7 @@ public protocol SoundIsolationModel: Sendable {
 }
 
 extension SoundIsolationModel {
-    /// Voice only, at any valid format, with resampling and channel policy conversions.
+    /// Voice only, with runtime-determined native format and automatic resampling and channel policy conversions.
     public var capabilities: SoundIsolationCapabilities { SoundIsolationCapabilities() }
 
     /// Returns `nil`, for a model that needs no assets.
@@ -85,8 +86,8 @@ extension SoundIsolationModel {
 /// The sounds, native audio format rules, and automatic conversions that a sound isolation model supports.
 ///
 /// The isolator checks ``sounds`` before preparing assets, opening files, converting buffers,
-/// or reading from a stream, and throws a ``SoundIsolationError`` with kind
-/// ``SoundIsolationError/Kind/unsupportedSound`` when the requested sound is absent.
+/// or reading from a stream, and validates each ``SoundIsolationRequest`` with
+/// ``SoundIsolationRequest/validate(for:)`` before creating executors or staging files.
 public struct SoundIsolationCapabilities: Sendable, Hashable {
     /// How a model's engine accepts sample rates before resampling.
     public struct SampleRateSupport: Sendable, Hashable {
@@ -104,22 +105,42 @@ public struct SoundIsolationCapabilities: Sendable, Hashable {
             self.storage = storage
         }
 
-        /// The engine accepts any valid PCM sample rate natively.
+        /// The engine accepts any valid PCM sample rate natively, up to the package limit.
         public static let any = SampleRateSupport(.any)
 
         /// The engine runs at one native sample rate, in hertz.
+        ///
+        /// `sampleRate` must be finite, positive, and no greater than the package's maximum sample rate.
         public static func fixed(_ sampleRate: Double) -> SampleRateSupport {
-            SampleRateSupport(.fixed(sampleRate))
+            precondition(
+                sampleRate.isFinite && sampleRate > 0 && sampleRate <= PCM.maximumSampleRate,
+                "A native sample rate must be finite, positive, and at most \(PCM.maximumSampleRate) Hz."
+            )
+            return SampleRateSupport(.fixed(sampleRate))
         }
 
         /// The engine accepts native sample rates in a closed range, in hertz.
+        ///
+        /// Both bounds must be finite, positive, and no greater than the package's maximum sample rate.
         public static func range(_ rates: ClosedRange<Double>) -> SampleRateSupport {
-            SampleRateSupport(.range(rates))
+            precondition(
+                rates.lowerBound.isFinite && rates.upperBound.isFinite
+                    && rates.lowerBound > 0 && rates.upperBound <= PCM.maximumSampleRate,
+                "Native sample rate bounds must be finite, positive, and at most \(PCM.maximumSampleRate) Hz."
+            )
+            return SampleRateSupport(.range(rates))
         }
 
-        /// The engine accepts a fixed set of native sample rates, in hertz.
+        /// The engine accepts a non-empty set of native sample rates, in hertz.
+        ///
+        /// Every rate must be finite, positive, and no greater than the package's maximum sample rate.
         public static func set(_ rates: Set<Double>) -> SampleRateSupport {
-            SampleRateSupport(.set(rates))
+            precondition(
+                !rates.isEmpty
+                    && rates.allSatisfy { $0.isFinite && $0 > 0 && $0 <= PCM.maximumSampleRate },
+                "A native sample rate set must be non-empty and contain only finite positive rates up to \(PCM.maximumSampleRate) Hz."
+            )
+            return SampleRateSupport(.set(rates))
         }
 
         /// The engine accepts sample rates determined at run time, such as by probing an audio unit.
@@ -131,10 +152,27 @@ public struct SoundIsolationCapabilities: Sendable, Hashable {
             return nil
         }
 
-        /// Whether sample-rate support is determined by probing the engine at run time.
+        /// Whether sample-rate support is determined at run time rather than declared ahead of time.
         public var requiresRuntimeProbe: Bool {
             if case .runtimeDetermined = storage { return true }
             return false
+        }
+
+        /// Returns whether the engine accepts `sampleRate` natively without resampling,
+        /// or `nil` when support is determined at run time.
+        ///
+        /// Rates that are not finite, not positive, or above the package limit always return `false`.
+        public func supportsNatively(_ sampleRate: Double) -> Bool? {
+            guard sampleRate.isFinite, sampleRate > 0, sampleRate <= PCM.maximumSampleRate else {
+                return false
+            }
+            switch storage {
+            case .any: return true
+            case .fixed(let rate): return sampleRate == rate
+            case .range(let rates): return rates.contains(sampleRate)
+            case .set(let rates): return rates.contains(sampleRate)
+            case .runtimeDetermined: return nil
+            }
         }
     }
 
@@ -144,6 +182,7 @@ public struct SoundIsolationCapabilities: Sendable, Hashable {
             case any
             case exact(Int)
             case range(ClosedRange<Int>)
+            case runtimeDetermined
         }
 
         let storage: Storage
@@ -152,26 +191,51 @@ public struct SoundIsolationCapabilities: Sendable, Hashable {
             self.storage = storage
         }
 
-        /// The engine accepts any valid channel count natively.
+        /// The engine accepts any valid channel count natively, up to the package limit.
         public static let any = ChannelSupport(.any)
 
         /// The engine accepts one native channel count, such as `1` for mono.
+        ///
+        /// `count` must be between `1` and the package's maximum channel count.
         public static func exact(_ count: Int) -> ChannelSupport {
-            ChannelSupport(.exact(count))
+            precondition(
+                (1 ... PCM.maximumChannelCount).contains(count),
+                "A native channel count must be between 1 and \(PCM.maximumChannelCount)."
+            )
+            return ChannelSupport(.exact(count))
         }
 
         /// The engine accepts a closed range of native channel counts, such as `1 ... 2` for mono and stereo.
+        ///
+        /// Both bounds must be between `1` and the package's maximum channel count.
         public static func range(_ counts: ClosedRange<Int>) -> ChannelSupport {
-            ChannelSupport(.range(counts))
+            precondition(
+                counts.lowerBound >= 1 && counts.upperBound <= PCM.maximumChannelCount,
+                "Native channel bounds must be between 1 and \(PCM.maximumChannelCount)."
+            )
+            return ChannelSupport(.range(counts))
         }
 
-        /// Whether the engine accepts `channelCount` natively without downmix or per-channel splitting.
-        public func acceptsNatively(_ channelCount: Int) -> Bool {
-            guard channelCount >= 1 else { return false }
+        /// The engine accepts channel counts determined at run time.
+        public static let runtimeDetermined = ChannelSupport(.runtimeDetermined)
+
+        /// Whether channel support is determined at run time rather than declared ahead of time.
+        public var requiresRuntimeProbe: Bool {
+            if case .runtimeDetermined = storage { return true }
+            return false
+        }
+
+        /// Returns whether the engine accepts `channelCount` natively without downmix or per-channel splitting,
+        /// or `nil` when support is determined at run time.
+        ///
+        /// Counts outside `1 ... 65_535` always return `false`.
+        public func supportsNatively(_ channelCount: Int) -> Bool? {
+            guard (1 ... PCM.maximumChannelCount).contains(channelCount) else { return false }
             switch storage {
             case .any: return true
             case .exact(let count): return channelCount == count
             case .range(let range): return range.contains(channelCount)
+            case .runtimeDetermined: return nil
             }
         }
     }
@@ -201,8 +265,8 @@ public struct SoundIsolationCapabilities: Sendable, Hashable {
     ///   - supportsChannelPolicy: Whether ``IsolationOptions/channelPolicy`` applies to extra channels.
     public init(
         sounds: Set<SoundIsolator.Sound> = [.voice],
-        nativeSampleRates: SampleRateSupport = .any,
-        nativeChannels: ChannelSupport = .any,
+        nativeSampleRates: SampleRateSupport = .runtimeDetermined,
+        nativeChannels: ChannelSupport = .runtimeDetermined,
         resamplesOtherSampleRates: Bool = true,
         supportsChannelPolicy: Bool = true
     ) {
@@ -235,6 +299,48 @@ public struct SoundIsolationRequest: Sendable, Equatable {
         self.sound = sound
         self.sampleRate = sampleRate
         self.channelCount = channelCount
+    }
+
+    /// Checks whether a model with `capabilities` can serve this request.
+    ///
+    /// - Parameter capabilities: The selected model's capabilities.
+    /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unsupportedSound`` when
+    ///   `capabilities` does not include ``sound``, ``SoundIsolationError/Kind/invalidAudio`` when
+    ///   ``sampleRate`` or ``channelCount`` is malformed, or ``SoundIsolationError/Kind/unsupportedAudioFormat``
+    ///   when the input format exceeds package limits or cannot be served or adapted under `capabilities`.
+    public func validate(for capabilities: SoundIsolationCapabilities) throws {
+        guard capabilities.sounds.contains(sound) else {
+            throw SoundIsolationError.unsupportedSound(
+                "The model cannot isolate the sound \"\(sound.rawValue)\"."
+            )
+        }
+        try PCM.validateFormat(sampleRate: sampleRate, channelCount: channelCount)
+
+        if capabilities.nativeChannels.supportsNatively(channelCount) == false {
+            let canAdaptWithChannelPolicy =
+                channelCount > 1
+                && capabilities.supportsChannelPolicy
+                && capabilities.nativeChannels.supportsNatively(1) != false
+            guard canAdaptWithChannelPolicy else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "The model does not support \(channelCount)-channel input."
+                )
+            }
+        }
+
+        if capabilities.nativeSampleRates.supportsNatively(sampleRate) == false {
+            guard capabilities.resamplesOtherSampleRates else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "The model does not support \(sampleRate) Hz input without resampling."
+                )
+            }
+            if let fixedRate = capabilities.nativeSampleRates.fixedSampleRate {
+                let preflightChannels =
+                    capabilities.nativeChannels.supportsNatively(channelCount) == true ? channelCount : 1
+                _ = try StreamResampler(from: sampleRate, to: fixedRate, channelCount: preflightChannels)
+                _ = try StreamResampler(from: fixedRate, to: sampleRate, channelCount: preflightChannels)
+            }
+        }
     }
 }
 

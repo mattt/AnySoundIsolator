@@ -353,12 +353,146 @@ import Testing
         #expect(system.sounds == [.voice])
         #expect(system.nativeSampleRates.requiresRuntimeProbe)
         #expect(system.nativeSampleRates.fixedSampleRate == nil)
+        #expect(system.nativeSampleRates.supportsNatively(48_000) == nil)
+        #expect(system.nativeSampleRates.supportsNatively(-1) == false)
+        #expect(system.nativeSampleRates.supportsNatively(16_777_217) == false)
         #expect(!system.resamplesOtherSampleRates)
-        #expect(system.nativeChannels.acceptsNatively(1))
-        #expect(system.nativeChannels.acceptsNatively(2))
-        #expect(!system.nativeChannels.acceptsNatively(3))
+        #expect(system.nativeChannels.supportsNatively(1) == true)
+        #expect(system.nativeChannels.supportsNatively(2) == true)
+        #expect(system.nativeChannels.supportsNatively(3) == false)
+        #expect(system.nativeChannels.supportsNatively(0) == false)
         #expect(system.supportsChannelPolicy)
         #expect(SoundIsolator().capabilities == system)
+
+        // Default undeclared capabilities do not claim native support for arbitrary formats.
+        let defaults = SoundIsolationCapabilities()
+        #expect(defaults.nativeSampleRates.requiresRuntimeProbe)
+        #expect(defaults.nativeChannels.requiresRuntimeProbe)
+        #expect(defaults.nativeSampleRates.supportsNatively(48_000) == nil)
+        #expect(defaults.nativeChannels.supportsNatively(2) == nil)
+        #expect(SoundIsolationCapabilities.ChannelSupport.any.supportsNatively(65_535) == true)
+        #expect(SoundIsolationCapabilities.ChannelSupport.any.supportsNatively(65_536) == false)
+        #expect(SoundIsolationCapabilities.SampleRateSupport.set([16_000, 48_000]).supportsNatively(48_000) == true)
+        #expect(SoundIsolationCapabilities.SampleRateSupport.set([16_000, 48_000]).supportsNatively(44_100) == false)
+        #expect(
+            SoundIsolationCapabilities.SampleRateSupport.range(8_000 ... 48_000).supportsNatively(24_000) == true
+        )
+        #expect(
+            SoundIsolationCapabilities.SampleRateSupport.range(8_000 ... 48_000).supportsNatively(96_000) == false
+        )
+    }
+
+    /// Capabilities are enforced before creating executors, while inapplicable tuning options are ignored.
+    @Test func capabilitiesAreEnforcedBeforeCreatingExecutors() async throws {
+        // Mono model declaring `.set([48_000])` with both conversions disabled.
+        let strictMonoCaps = SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .set([48_000]),
+            nativeChannels: .exact(1),
+            resamplesOtherSampleRates: false,
+            supportsChannelPolicy: false
+        )
+        let strictExecutors = Counter()
+        let strictModel = StandInModel(
+            sampleRate: 48_000,
+            channelCount: 1,
+            customCapabilities: strictMonoCaps,
+            executors: strictExecutors
+        )
+        let strictIsolator = SoundIsolator(model: strictModel)
+        let mono44 = TestAudio.voice(seconds: 0.1, sampleRate: 44_100)
+        let mono48 = TestAudio.voice(seconds: 0.1, sampleRate: 48_000)
+
+        // 44.1 kHz stereo with `.perChannel` fails with `.unsupportedAudioFormat` and creates no executors.
+        await #expect {
+            _ = try await strictIsolator.isolate(
+                try TestAudio.buffer([mono44, mono44], sampleRate: 44_100),
+                options: IsolationOptions(channelPolicy: .perChannel)
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        // 44.1 kHz mono also fails before executor creation.
+        await #expect {
+            _ = try await strictIsolator.isolate(try TestAudio.buffer([mono44], sampleRate: 44_100))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        // 48 kHz stereo fails because `supportsChannelPolicy` is false.
+        await #expect {
+            _ = try await strictIsolator.isolate(try TestAudio.buffer([mono48, mono48], sampleRate: 48_000))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await strictExecutors.value == 0)
+
+        // 48 kHz mono succeeds even with `.perChannel` (tuning option is ignored on mono input).
+        let strictResult = try await strictIsolator.isolate(
+            try TestAudio.buffer([mono48], sampleRate: 48_000),
+            options: IsolationOptions(channelPolicy: .perChannel)
+        )
+        #expect(strictResult.buffer.frameLength == mono48.count)
+        #expect(await strictExecutors.value == 1)
+
+        // A stereo-only model rejects mono input with `.unsupportedAudioFormat` before creating an executor.
+        let stereoOnlyCaps = SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .any,
+            nativeChannels: .exact(2),
+            resamplesOtherSampleRates: false,
+            supportsChannelPolicy: false
+        )
+        let stereoExecutors = Counter()
+        let stereoModel = StandInModel(
+            sampleRate: nil,
+            channelCount: 2,
+            customCapabilities: stereoOnlyCaps,
+            executors: stereoExecutors
+        )
+        await #expect {
+            _ = try await SoundIsolator(model: stereoModel).isolate(try TestAudio.buffer([mono48]))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await stereoExecutors.value == 0)
+        // Stereo input succeeds and ignores `.perChannel`.
+        let stereoResult = try await SoundIsolator(model: stereoModel).isolate(
+            try TestAudio.buffer([mono48, mono48]),
+            options: IsolationOptions(channelPolicy: .perChannel)
+        )
+        #expect(stereoResult.buffer.format.channelCount == 2)
+        #expect(await stereoExecutors.value == 1)
+
+        // When `resamplesOtherSampleRates` is false and native rates are runtime-determined,
+        // a differing executor rate is refused instead of silently resampled.
+        let noResampleCaps = SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .runtimeDetermined,
+            nativeChannels: .exact(1),
+            resamplesOtherSampleRates: false,
+            supportsChannelPolicy: true
+        )
+        let noResampleModel = StandInModel(sampleRate: 48_000, channelCount: 1, customCapabilities: noResampleCaps)
+        await #expect {
+            _ = try await SoundIsolator(model: noResampleModel).isolate(
+                try TestAudio.buffer([mono44], sampleRate: 44_100)
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+
+        // First executor validation runs before creating remaining per-channel executors.
+        let badRateExecutors = Counter()
+        let badRateModel = StandInModel(sampleRate: 1e12, channelCount: 1, executors: badRateExecutors)
+        await #expect {
+            _ = try await SoundIsolator(model: badRateModel).isolate(
+                try TestAudio.buffer([mono48, mono48, mono48, mono48]),
+                options: IsolationOptions(channelPolicy: .perChannel)
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidResult
+        }
+        #expect(await badRateExecutors.value == 1)
     }
 
     // MARK: - Values that a caller or an engine supplies
