@@ -391,7 +391,8 @@
                 #expect(!FileManager.default.fileExists(atPath: blob.path))
                 let installation = Task { try await store.install(checkpoint) }
                 // The request for the file's metadata comes before the wait for the lock.
-                try await waitUntil("the installation asks for the file") {
+                // In a full test run, the installation's task can wait tens of seconds for a thread.
+                try await waitUntil("the installation asks for the file", limit: .seconds(90)) {
                     server.requests.contains { $0.method == "HEAD" }
                 }
                 #expect(!Self.hasEntry(at: snapshot))
