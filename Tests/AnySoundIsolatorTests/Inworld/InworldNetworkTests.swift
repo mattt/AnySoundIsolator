@@ -744,6 +744,100 @@
             }
         }
 
+        /// `validateSafetensors` rejects overlapping nonempty tensor ranges and headers of 100,000,000 bytes or more
+        /// before JSON parsing or MLX evaluation, while allowing disjoint and empty tensor ranges.
+        @Test func safetensorsRejectsOverlappingTensorRangesAndOversizedHeader() async throws {
+            func makeSafetensors(headerJSON: String, payloadByteCount: Int) -> Data {
+                let headerBytes = Data(headerJSON.utf8)
+                var length = UInt64(headerBytes.count).littleEndian
+                var result = Data(bytes: &length, count: 8)
+                result.append(headerBytes)
+                result.append(Data(repeating: 0, count: payloadByteCount))
+                return result
+            }
+
+            // 1. Two tensor names sharing the exact same 8-byte range are rejected as `.unsupportedCheckpoint`.
+            let sharedRange = makeSafetensors(
+                headerJSON: """
+                    {"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}
+                    """,
+                payloadByteCount: 8
+            )
+            #expect {
+                try InworldRuntime.validateSafetensors(data: sharedRange, name: "overlap.safetensors")
+            } throws: { error in
+                guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                    return false
+                }
+                return error.message.contains("overlaps")
+            }
+
+            // Also verify the rejection flows through `InworldSoundIsolationModel.makeExecutor(for:)`.
+            try await withTemporaryDirectory { directory in
+                let overlapFile = directory.appending(path: "overlap.safetensors")
+                try sharedRange.write(to: overlapFile)
+                let model = InworldSoundIsolationModel(assets: .file(overlapFile))
+                await #expect {
+                    _ = try await model.makeExecutor(
+                        for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                    )
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return error.message.contains("overlaps")
+                }
+            }
+
+            // 2. Partially overlapping nonempty ranges are rejected; adjacent and empty ranges are accepted.
+            let partialOverlap = makeSafetensors(
+                headerJSON: """
+                    {"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}
+                    """,
+                payloadByteCount: 12
+            )
+            #expect {
+                try InworldRuntime.validateSafetensors(data: partialOverlap, name: "partial.safetensors")
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
+            }
+
+            let disjointAndEmpty = makeSafetensors(
+                headerJSON: """
+                    {"empty":{"dtype":"F32","shape":[0],"data_offsets":[0,0]},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}
+                    """,
+                payloadByteCount: 16
+            )
+            try InworldRuntime.validateSafetensors(data: disjointAndEmpty, name: "valid.safetensors")
+
+            // 3. A header of 100,000,000 bytes or more is rejected before copying or parsing JSON.
+            var hugeLength = InworldRuntime.maximumSafetensorsHeaderByteCount.littleEndian
+            var hugeHeader = Data(bytes: &hugeLength, count: 8)
+            hugeHeader.append(Data(repeating: 0, count: 16))
+            #expect {
+                try InworldRuntime.validateSafetensors(data: hugeHeader, name: "huge-header.safetensors")
+            } throws: { error in
+                guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                    return false
+                }
+                return error.message.contains("exceeds the maximum")
+            }
+
+            // Also verify the header limit triggers before JSON parsing when `headerLength <= data.count - 8`.
+            #expect {
+                try InworldRuntime.validateSafetensors(
+                    data: disjointAndEmpty,
+                    name: "limited-header.safetensors",
+                    maximumHeaderByteCount: 16
+                )
+            } throws: { error in
+                guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                    return false
+                }
+                return error.message.contains("exceeds the maximum")
+            }
+        }
+
         /// The last owner of a runtime can be on any thread.
         /// The runtime, with its compiled function, is released on the thread of `InworldDevice`.
         @Test func runtimeIsReleasedOnTheDeviceThread() async throws {

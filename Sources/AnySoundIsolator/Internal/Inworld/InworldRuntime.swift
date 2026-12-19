@@ -78,6 +78,9 @@
         /// when a caller supplies a huge or sparse file through ``InworldSoundIsolationModel/Assets/file(_:)``.
         nonisolated static let maximumCheckpointByteCount: Int64 = 1 << 30
 
+        /// Maximum safetensors JSON header length accepted before copying or parsing (matching MLX's limit).
+        nonisolated static let maximumSafetensorsHeaderByteCount: UInt64 = 100_000_000
+
         /// Runs blocking checkpoint reads off Swift's cooperative thread pool.
         private nonisolated static let files = BlockingFileWork(label: "AnySoundIsolator.InworldRuntime.files")
 
@@ -152,8 +155,13 @@
             )
         }
 
-        /// Validates a safetensors payload's header and every tensor's byte range against `data`.
-        nonisolated static func validateSafetensors(data: Data, name: String) throws {
+        /// Validates a safetensors payload's header and every tensor's byte range against `data`,
+        /// rejecting oversized headers and overlapping nonempty tensor ranges before MLX evaluation.
+        nonisolated static func validateSafetensors(
+            data: Data,
+            name: String,
+            maximumHeaderByteCount: UInt64 = maximumSafetensorsHeaderByteCount
+        ) throws {
             guard data.count >= 8 else {
                 throw SoundIsolationError.unsupportedCheckpoint(
                     "\(name) is not a valid safetensors file: the file is shorter than the 8-byte header length."
@@ -164,6 +172,11 @@
                 _ = data.copyBytes(to: destination, from: 0 ..< 8)
             }
             let headerLength = UInt64(littleEndian: rawHeaderLength)
+            guard headerLength < maximumHeaderByteCount else {
+                throw SoundIsolationError.unsupportedCheckpoint(
+                    "\(name) is not a valid safetensors file: its header length (\(headerLength)) exceeds the maximum (\(maximumHeaderByteCount - 1) bytes)."
+                )
+            }
             guard headerLength > 0, headerLength <= UInt64(data.count - 8) else {
                 throw SoundIsolationError.unsupportedCheckpoint(
                     "\(name) is not a valid safetensors file: its header length (\(headerLength)) exceeds the file size."
@@ -191,6 +204,7 @@
                 "I64": 8, "U64": 8, "F64": 8, "C64": 8,
                 "C128": 16,
             ]
+            var nonemptyRanges: [(start: Int64, end: Int64, name: String)] = []
             for (tensorName, rawEntry) in header where tensorName != "__metadata__" {
                 guard let entry = rawEntry as? [String: Any],
                     let dtype = entry["dtype"] as? String,
@@ -232,6 +246,21 @@
                             "\(name) is not a valid safetensors file: tensor \(tensorName) byte length does not match its shape."
                         )
                     }
+                }
+                if end > start {
+                    nonemptyRanges.append((start: start, end: end, name: tensorName))
+                }
+            }
+            nonemptyRanges.sort { lhs, rhs in
+                lhs.start != rhs.start ? lhs.start < rhs.start : lhs.end < rhs.end
+            }
+            for index in 1 ..< nonemptyRanges.count {
+                let previous = nonemptyRanges[index - 1]
+                let current = nonemptyRanges[index]
+                guard previous.end <= current.start else {
+                    throw SoundIsolationError.unsupportedCheckpoint(
+                        "\(name) is not a valid safetensors file: tensor \(current.name) overlaps \(previous.name)."
+                    )
                 }
             }
         }
