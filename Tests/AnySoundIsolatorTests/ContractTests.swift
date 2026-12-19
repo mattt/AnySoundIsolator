@@ -832,6 +832,34 @@ import Testing
         withExtendedLifetime(failed) {}
     }
 
+    /// Overlapping `next()` calls on two copies of the same stream iterator are rejected with `.invalidState`.
+    @MainActor @Test func overlappingCallsOnCopiedStreamIteratorThrowInvalidState() async throws {
+        let (buffers, continuation) = AsyncStream<AudioInput>.makeStream()
+        defer { continuation.finish() }
+        let requests = Mutex(0)
+        let source = CountedSource(base: buffers) { requests.withLock { $0 += 1 } }
+        var first = SoundIsolator(model: StandInModel()).streamIsolation(of: source).makeAsyncIterator()
+        var copy = first
+
+        let pending = Task { @MainActor in
+            try await first.next()
+        }
+        try await waitUntil("first iterator waits for source") { requests.withLock { $0 } == 1 }
+
+        await #expect {
+            _ = try await copy.next()
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidState
+        }
+
+        // The first call still completes cleanly once input arrives.
+        let piece = try TestAudio.buffer([Array(input.prefix(256))])
+        continuation.yield(AudioInput(buffer: piece))
+        continuation.finish()
+        let received = try await pending.value
+        #expect(received?.buffer.frameLength == 256)
+    }
+
     /// The comparison that the tests use fails for a signal that is not finite.
     @Test func differenceOfSignalsThatAreNotFiniteIsInfinite() {
         let signal: [Float] = [0, 0.5, -0.5, 1]

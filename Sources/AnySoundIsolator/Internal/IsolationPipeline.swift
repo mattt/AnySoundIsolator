@@ -49,7 +49,9 @@ actor IsolationPipeline {
 
     /// Takes the next frames of the input and returns the output that is ready.
     func process(_ input: AudioSamples, sampleRate: Double) async throws -> [IsolatedSamples] {
-        precondition(!isFinished, "The stream already finished.")
+        guard !isFinished else {
+            throw SoundIsolationError.invalidState("The stream already finished.")
+        }
         do {
             if lanes.isEmpty {
                 try await configure(sampleRate: sampleRate, channelCount: input.channelCount)

@@ -45,50 +45,63 @@ where Source.Element == AudioInput {
 
     /// Creates an iterator with a new executor that reads the source from its start.
     ///
-    /// Creation of the source's iterator is deferred until the first call to ``AsyncIterator/next(isolation:)``
-    /// passes cancellation and capability checks.
+    /// Creation of both the source's iterator and the isolation pipeline is deferred until the first call to
+    /// ``AsyncIterator/next(isolation:)`` passes cancellation and capability checks.
     public func makeAsyncIterator() -> AsyncIterator {
         AsyncIterator(
-            sourceSequence: source,
-            model: model,
-            sound: sound,
-            pipeline: IsolationPipeline(model: model, sound: sound, options: options)
+            state: AsyncIterator.State(
+                sourceSequence: source,
+                model: model,
+                sound: sound,
+                options: options
+            )
         )
     }
 
     /// Reads the source and returns isolated sound as it becomes ready.
     public struct AsyncIterator: AsyncIteratorProtocol {
-        private var sourceSequence: Source?
-        private var source: Source.AsyncIterator?
-        private var model: (any SoundIsolationModel)?
-        private var validatedCapabilities: SoundIsolationCapabilities?
-        private let sound: SoundIsolator.Sound
-        private var pipeline: IsolationPipeline?
-        private var intake: Intake? = Intake()
-        private var outputFormat: AVAudioFormat?
-        private var ready: [IsolatedSamples] = []
-        private var hasValidated = false
-        private var isFinished = false
+        /// Shared state for copies of one iterator so completion, release, and active-call guards stay in sync.
+        final class State {
+            var sourceSequence: Source?
+            var source: Source.AsyncIterator?
+            var model: (any SoundIsolationModel)?
+            var validatedCapabilities: SoundIsolationCapabilities?
+            let sound: SoundIsolator.Sound
+            let options: IsolationOptions
+            var pipeline: IsolationPipeline?
+            var intake: Intake? = Intake()
+            var outputFormat: AVAudioFormat?
+            var ready: [IsolatedSamples] = []
+            var hasStarted = false
+            var isFinished = false
+            var isAdvancing = false
 
-        init(
-            sourceSequence: Source,
-            model: any SoundIsolationModel,
-            sound: SoundIsolator.Sound,
-            pipeline: IsolationPipeline
-        ) {
-            self.sourceSequence = sourceSequence
-            self.model = model
-            self.sound = sound
-            self.pipeline = pipeline
+            init(
+                sourceSequence: Source,
+                model: any SoundIsolationModel,
+                sound: SoundIsolator.Sound,
+                options: IsolationOptions
+            ) {
+                self.sourceSequence = sourceSequence
+                self.model = model
+                self.sound = sound
+                self.options = options
+            }
+
+            func releaseResources() {
+                sourceSequence = nil
+                source = nil
+                model = nil
+                validatedCapabilities = nil
+                pipeline = nil
+                intake = nil
+            }
         }
 
-        private mutating func releaseResources() {
-            sourceSequence = nil
-            source = nil
-            model = nil
-            validatedCapabilities = nil
-            pipeline = nil
-            intake = nil
+        private let state: State
+
+        init(state: State) {
+            self.state = state
         }
 
         /// Reads the source until some isolated sound is ready, and returns it.
@@ -99,67 +112,82 @@ where Source.Element == AudioInput {
         public mutating func next(
             isolation actor: isolated (any Actor)? = #isolation
         ) async throws -> IsolatedAudio? {
+            guard !state.isAdvancing else {
+                throw SoundIsolationError.invalidState(
+                    "Overlapping calls on copies of the same IsolationStream iterator are not supported."
+                )
+            }
+            state.isAdvancing = true
+            defer { state.isAdvancing = false }
+
             do {
-                while ready.isEmpty {
-                    guard !isFinished else {
-                        outputFormat = nil
+                while state.ready.isEmpty {
+                    guard !state.isFinished else {
+                        state.outputFormat = nil
                         return nil
                     }
                     try Task.checkCancellation()
-                    if !hasValidated {
-                        try model?.validateSound(sound)
-                        validatedCapabilities = model?.capabilities
-                        hasValidated = true
-                        source = sourceSequence?.makeAsyncIterator()
-                        sourceSequence = nil
-                        model = nil
+                    if !state.hasStarted {
+                        guard let model = state.model else {
+                            state.isFinished = true
+                            state.releaseResources()
+                            state.outputFormat = nil
+                            return nil
+                        }
+                        try model.validateSound(state.sound)
+                        state.validatedCapabilities = model.capabilities
+                        state.hasStarted = true
+                        state.pipeline = IsolationPipeline(model: model, sound: state.sound, options: state.options)
+                        state.source = state.sourceSequence?.makeAsyncIterator()
+                        state.sourceSequence = nil
+                        state.model = nil
                     }
-                    let input = try await source?.next(isolation: actor)
+                    let input = try await state.source?.next(isolation: actor)
                     // A source such as `AsyncStream` returns `nil` when its task is cancelled.
                     // That is not the end of the input, so do not flush the engine.
                     try Task.checkCancellation()
                     if let input {
-                        guard var currentIntake = intake, let pipeline else {
-                            isFinished = true
-                            releaseResources()
-                            outputFormat = nil
+                        guard var currentIntake = state.intake, let pipeline = state.pipeline else {
+                            state.isFinished = true
+                            state.releaseResources()
+                            state.outputFormat = nil
                             return nil
                         }
-                        if currentIntake.format == nil, let capabilities = validatedCapabilities {
+                        if currentIntake.format == nil, let capabilities = state.validatedCapabilities {
                             try SoundIsolationRequest(
-                                sound: sound,
+                                sound: state.sound,
                                 sampleRate: input.storage.format.sampleRate,
                                 channelCount: Int(input.storage.format.channelCount)
                             ).validate(for: capabilities)
                         }
                         let samples = try currentIntake.samples(from: input.storage)
-                        intake = currentIntake
-                        outputFormat = currentIntake.format
+                        state.intake = currentIntake
+                        state.outputFormat = currentIntake.format
                         let sampleRate = input.storage.format.sampleRate
-                        ready = try await pipeline.process(samples, sampleRate: sampleRate)
+                        state.ready = try await pipeline.process(samples, sampleRate: sampleRate)
                     } else {
-                        isFinished = true
-                        let tail = try await pipeline?.finish() ?? []
-                        releaseResources()
+                        state.isFinished = true
+                        let tail = try await state.pipeline?.finish() ?? []
+                        state.releaseResources()
                         // A zero-latency engine can return no tail after the task was cancelled in `finish()`.
                         try Task.checkCancellation()
-                        ready = tail
+                        state.ready = tail
                     }
                 }
                 // The engine can take a long time, so check again before delivery.
                 try Task.checkCancellation()
-                guard let format = outputFormat else { return nil }
-                let piece = ready.removeFirst()
-                if isFinished && ready.isEmpty {
-                    outputFormat = nil
+                guard let format = state.outputFormat else { return nil }
+                let piece = state.ready.removeFirst()
+                if state.isFinished && state.ready.isEmpty {
+                    state.outputFormat = nil
                 }
                 return try IsolatedAudio(piece, format: format)
             } catch {
                 // A failure is the end of the stream.
-                isFinished = true
-                ready = []
-                outputFormat = nil
-                releaseResources()
+                state.isFinished = true
+                state.ready = []
+                state.outputFormat = nil
+                state.releaseResources()
                 throw error
             }
         }

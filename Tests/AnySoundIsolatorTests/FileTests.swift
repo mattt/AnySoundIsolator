@@ -787,6 +787,37 @@ import Testing
         #expect(start != nil)
     }
 
+    /// Copying the public file stream iterator before reading shares its completion state,
+    /// while a separate `makeAsyncIterator()` call reads the file independently from the start.
+    @Test func copiedPublicFileStreamIteratorStaysFinished() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executors = Counter()
+        let stream = SoundIsolator(model: StandInModel(executors: executors)).streamIsolation(contentsOf: source)
+
+        var first = stream.makeAsyncIterator()
+        var copy = first
+        var frames: AVAudioFrameCount = 0
+        while let piece = try await first.next() {
+            frames += piece.buffer.frameLength
+        }
+        #expect(frames == 96_000)
+        #expect(await executors.value == 1)
+
+        // Advancing the pre-read copy returns `nil` without opening another reader or trapping.
+        #expect(try await copy.next() == nil)
+        #expect(await executors.value == 1)
+
+        // A new iterator from the same sequence runs independently.
+        var independent = stream.makeAsyncIterator()
+        var secondFrames: AVAudioFrameCount = 0
+        while let piece = try await independent.next() {
+            secondFrames += piece.buffer.frameLength
+        }
+        #expect(secondFrames == 96_000)
+        #expect(await executors.value == 2)
+    }
+
     /// When an engine fails before EOF, keeping the stream iterator alive does not keep the source file open.
     @Test func failedFileStreamIteratorClosesSourceFile() async throws {
         let (directory, source, _) = try Self.workspace()
