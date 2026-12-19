@@ -60,10 +60,11 @@ where Source.Element == AudioInput {
     public struct AsyncIterator: AsyncIteratorProtocol {
         private var sourceSequence: Source?
         private var source: Source.AsyncIterator?
-        private let model: any SoundIsolationModel
+        private var model: (any SoundIsolationModel)?
         private let sound: SoundIsolator.Sound
-        private let pipeline: IsolationPipeline
-        private var intake = Intake()
+        private var pipeline: IsolationPipeline?
+        private var intake: Intake? = Intake()
+        private var outputFormat: AVAudioFormat?
         private var ready: [IsolatedSamples] = []
         private var hasValidated = false
         private var isFinished = false
@@ -80,6 +81,14 @@ where Source.Element == AudioInput {
             self.pipeline = pipeline
         }
 
+        private mutating func releaseResources() {
+            sourceSequence = nil
+            source = nil
+            model = nil
+            pipeline = nil
+            intake = nil
+        }
+
         /// Reads the source until some isolated sound is ready, and returns it.
         ///
         /// - Parameter actor: The actor that the caller runs on.
@@ -90,37 +99,55 @@ where Source.Element == AudioInput {
         ) async throws -> IsolatedAudio? {
             do {
                 while ready.isEmpty {
-                    guard !isFinished else { return nil }
+                    guard !isFinished else {
+                        outputFormat = nil
+                        return nil
+                    }
                     try Task.checkCancellation()
                     if !hasValidated {
-                        try model.validateSound(sound)
+                        try model?.validateSound(sound)
                         hasValidated = true
                         source = sourceSequence?.makeAsyncIterator()
                         sourceSequence = nil
+                        model = nil
                     }
                     let input = try await source?.next(isolation: actor)
                     // A source such as `AsyncStream` returns `nil` when its task is cancelled.
                     // That is not the end of the input, so do not flush the engine.
                     try Task.checkCancellation()
                     if let input {
-                        let samples = try intake.samples(from: input.storage)
+                        guard var currentIntake = intake, let pipeline else {
+                            isFinished = true
+                            releaseResources()
+                            outputFormat = nil
+                            return nil
+                        }
+                        let samples = try currentIntake.samples(from: input.storage)
+                        intake = currentIntake
+                        outputFormat = currentIntake.format
                         let sampleRate = input.storage.format.sampleRate
                         ready = try await pipeline.process(samples, sampleRate: sampleRate)
                     } else {
                         isFinished = true
-                        ready = try await pipeline.finish()
+                        let tail = try await pipeline?.finish() ?? []
+                        releaseResources()
+                        ready = tail
                     }
                 }
                 // The engine can take a long time, so check again before delivery.
                 try Task.checkCancellation()
-                guard let format = intake.format else { return nil }
-                return try IsolatedAudio(ready.removeFirst(), format: format)
+                guard let format = outputFormat else { return nil }
+                let piece = ready.removeFirst()
+                if isFinished && ready.isEmpty {
+                    outputFormat = nil
+                }
+                return try IsolatedAudio(piece, format: format)
             } catch {
                 // A failure is the end of the stream.
                 isFinished = true
                 ready = []
-                sourceSequence = nil
-                source = nil
+                outputFormat = nil
+                releaseResources()
                 throw error
             }
         }

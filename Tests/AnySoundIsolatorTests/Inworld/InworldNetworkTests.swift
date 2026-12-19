@@ -311,6 +311,64 @@
             }
         }
 
+        /// Idle entries at other paths (including failed loads) are pruned so unique temporary URLs do not accumulate.
+        @Test func idleEntriesAcrossDistinctURLsArePruned() async throws {
+            try await withTemporaryDirectory { directory in
+                let load: @Sendable (URL) async throws -> InworldRuntime = { _ in
+                    await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { $0 }
+                }
+                for index in 0 ..< 8 {
+                    let url = directory.appending(path: "weights-\(index).safetensors")
+                    try Data([UInt8(index)]).write(to: url)
+                    let runtime = try await InworldRuntime.shared(contentsOf: url, load: load)
+                    withExtendedLifetime(runtime) {}
+                }
+                // Wait for async actor deinit of previous runtimes on `InworldDevice`, then trigger a final lookup.
+                let last = directory.appending(path: "weights-final.safetensors")
+                try Data([99]).write(to: last)
+                try await waitUntil("idle entries across paths are pruned") {
+                    let runtime = try? await InworldRuntime.shared(contentsOf: last, load: load)
+                    withExtendedLifetime(runtime) {}
+                    return InworldRuntime.totalEntryCount <= 2
+                }
+                #expect(InworldRuntime.totalEntryCount <= 2)
+
+                // A failed load at a unique URL also leaves no entry behind.
+                struct LoadFailure: Error {}
+                let failingURL = directory.appending(path: "failing.safetensors")
+                try Data([1]).write(to: failingURL)
+                await #expect(throws: LoadFailure.self) {
+                    _ = try await InworldRuntime.shared(contentsOf: failingURL) { _ in throw LoadFailure() }
+                }
+                #expect(InworldRuntime.entryCount(at: failingURL) == 0)
+            }
+        }
+
+        /// Keeping a completed or failed Inworld stream iterator alive does not pin the weights or MLX cache limit.
+        @Test func finishedInworldIteratorRestoresCacheLimitWhileKeptAlive() async throws {
+            try await withTemporaryDirectory { directory in
+                let checkpoint = directory.appending(path: "small.safetensors")
+                try InworldFixture.writeSmallCheckpoint(to: checkpoint)
+                let isolator = SoundIsolator(model: InworldSoundIsolationModel(assets: .file(checkpoint)))
+
+                // Set a custom limit above 512 MiB so we can observe acquisition and restoration.
+                let previousLimit = Memory.cacheLimit
+                let customLimit = 768 << 20
+                Memory.cacheLimit = customLimit
+                defer { Memory.cacheLimit = previousLimit }
+
+                let buffer = try TestAudio.buffer([TestAudio.voice(seconds: 0.05)])
+                var iterator = isolator.streamIsolation(of: Buffers([buffer])).makeAsyncIterator()
+                while try await iterator.next() != nil {}
+                // Keep `iterator` alive while checking that the runtime releases and restores the limit.
+                try await waitUntil("MLX cache limit is restored while completed iterator stays alive") {
+                    Memory.cacheLimit == customLimit
+                }
+                #expect(Memory.cacheLimit == customLimit)
+                withExtendedLifetime(iterator) {}
+            }
+        }
+
         /// MLX opens the location again after the key is made.
         /// A file that changes in between is refused, and its weights do not go under the key of the earlier file.
         @Test func fileThatChangesDuringTheLoadIsRefused() async throws {

@@ -50,32 +50,37 @@ actor IsolationPipeline {
     /// Takes the next frames of the input and returns the output that is ready.
     func process(_ input: AudioSamples, sampleRate: Double) async throws -> [IsolatedSamples] {
         precondition(!isFinished, "The stream already finished.")
-        if lanes.isEmpty {
-            try await configure(sampleRate: sampleRate, channelCount: input.channelCount)
-        }
-        guard sampleRate == self.sampleRate, input.channelCount == pendingSource.channelCount else {
-            throw SoundIsolationError.invalidAudio("The format of the input changed during the stream.")
-        }
-        guard input.frameCount > 0 else { return [] }
-        pendingSource.append(input)
-        received += input.frameCount
-        for index in lanes.indices {
-            var samples = AudioSamples(equalChannels: Array(input.channels[lanes[index].channels]))
-            if lanes[index].downmixes {
-                samples = samples.downmixed()
+        do {
+            if lanes.isEmpty {
+                try await configure(sampleRate: sampleRate, channelCount: input.channelCount)
             }
-            if let resampler = lanes[index].intoExecutor {
-                samples = try resampler.convert(samples)
+            guard sampleRate == self.sampleRate, input.channelCount == pendingSource.channelCount else {
+                throw SoundIsolationError.invalidAudio("The format of the input changed during the stream.")
             }
-            try await run(samples, lane: index)
+            guard input.frameCount > 0 else { return [] }
+            pendingSource.append(input)
+            received += input.frameCount
+            for index in lanes.indices {
+                var samples = AudioSamples(equalChannels: Array(input.channels[lanes[index].channels]))
+                if lanes[index].downmixes {
+                    samples = samples.downmixed()
+                }
+                if let resampler = lanes[index].intoExecutor {
+                    samples = try resampler.convert(samples)
+                }
+                try await run(samples, lane: index)
+            }
+            return deliver()
+        } catch {
+            release()
+            throw error
         }
-        return deliver()
     }
 
     /// Ends the input and returns the rest of the output.
     func finish() async throws -> [IsolatedSamples] {
         guard !isFinished else { return [] }
-        isFinished = true
+        defer { release() }
         for index in lanes.indices {
             if let resampler = lanes[index].intoExecutor {
                 try await run(try resampler.finish(), lane: index)
@@ -95,6 +100,12 @@ actor IsolationPipeline {
             lanes[index].ready.resize(to: received - delivered)
         }
         return deliver()
+    }
+
+    private func release() {
+        isFinished = true
+        lanes = []
+        pendingSource = AudioSamples(uncheckedChannelCount: 0)
     }
 
     private func configure(sampleRate: Double, channelCount: Int) async throws {

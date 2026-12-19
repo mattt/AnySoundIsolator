@@ -623,4 +623,39 @@ import Testing
         let start = try await fresh.next()
         #expect(start != nil)
     }
+
+    /// When an engine fails before EOF, keeping the stream iterator alive does not keep the source file open.
+    @Test func failedFileStreamIteratorClosesSourceFile() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let resolvedSourcePath = source.resolvingSymlinksInPath().path
+
+        struct EngineFailure: Error {}
+        let model = StandInModel(afterProcess: { frames in
+            if frames > 10_000 { throw EngineFailure() }
+        })
+        var iterator = SoundIsolator(model: model).streamIsolation(contentsOf: source).makeAsyncIterator()
+        await #expect {
+            while try await iterator.next() != nil {}
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .backendFailure
+        }
+
+        // Check open file descriptors while `iterator` is still alive.
+        let isStillOpen = Self.hasOpenDescriptor(forPath: resolvedSourcePath)
+        #expect(!isStillOpen)
+        withExtendedLifetime(iterator) {}
+    }
+
+    private static func hasOpenDescriptor(forPath targetPath: String) -> Bool {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        for fd in Int32(3) ..< Int32(256) {
+            if fcntl(fd, F_GETPATH, &buffer) == 0 {
+                let length = buffer.firstIndex(of: 0) ?? buffer.count
+                let path = String(decoding: buffer[..<length].map(UInt8.init(bitPattern:)), as: UTF8.self)
+                if path == targetPath { return true }
+            }
+        }
+        return false
+    }
 }

@@ -596,6 +596,60 @@ import Testing
         #expect(calls.withLock { $0 } == 2)
     }
 
+    /// A completed or failed stream iterator drops its executor and source even while the iterator stays alive.
+    @Test func finishedOrFailedIteratorReleasesExecutor() async throws {
+        final class WeakBox: @unchecked Sendable {
+            weak var executor: StandInExecutor?
+        }
+        struct TrackingModel: SoundIsolationModel {
+            let box: WeakBox
+            let shouldFail: Bool
+            var availability: Availability<Never> { .available }
+
+            func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
+                struct Boom: Error {}
+                let afterProcess: (@Sendable (Int) throws -> Void)?
+                if shouldFail {
+                    afterProcess = { _ in throw Boom() }
+                } else {
+                    afterProcess = nil
+                }
+                let executor = StandInExecutor(
+                    sampleRate: request.sampleRate,
+                    channelCount: 1,
+                    latency: 100,
+                    gain: 0.5,
+                    blockSize: 1,
+                    extraFrames: 0,
+                    afterProcess: afterProcess
+                )
+                box.executor = executor
+                return executor
+            }
+        }
+
+        // Completed iterator kept alive.
+        let completedBox = WeakBox()
+        let buffer = try TestAudio.buffer([Array(input.prefix(2_000))])
+        var completed = SoundIsolator(model: TrackingModel(box: completedBox, shouldFail: false))
+            .streamIsolation(of: Buffers([buffer]))
+            .makeAsyncIterator()
+        while try await completed.next() != nil {}
+        #expect(completedBox.executor == nil)
+        withExtendedLifetime(completed) {}
+
+        // Failed iterator kept alive.
+        let failedBox = WeakBox()
+        var failed = SoundIsolator(model: TrackingModel(box: failedBox, shouldFail: true))
+            .streamIsolation(of: Buffers([buffer]))
+            .makeAsyncIterator()
+        await #expect(throws: SoundIsolationError.self) {
+            _ = try await failed.next()
+        }
+        #expect(failedBox.executor == nil)
+        withExtendedLifetime(failed) {}
+    }
+
     /// The comparison that the tests use fails for a signal that is not finite.
     @Test func differenceOfSignalsThatAreNotFiniteIsInfinite() {
         let signal: [Float] = [0, 0.5, -0.5, 1]

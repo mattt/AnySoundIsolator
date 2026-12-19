@@ -236,9 +236,8 @@
                 )
             }
             let work = entries.withLock { entries in
-                // Remove the entries of earlier files at this location that nothing uses.
-                // A caller that holds such an entry and has not started to wait loads for itself alone.
-                for (other, entry) in entries where other.url == key.url && other != key {
+                // Remove idle entries across all locations so unique temporary URLs do not accumulate.
+                for (other, entry) in entries where other != key {
                     if entry.runtime == nil, !entry.load.isRunning, entry.load.callerCount == 0 {
                         entries[other] = nil
                     }
@@ -247,28 +246,40 @@
                 entries[key] = entry
                 return entry.load
             }
-            return try await work.value {
-                if let expectedIdentity, Self.key(for: url).identity != expectedIdentity {
-                    throw SoundIsolationError.assetVerificationFailed(
-                        "The checkpoint file \(url.lastPathComponent) changed after verification."
-                    )
+            do {
+                return try await work.value {
+                    if let expectedIdentity, Self.key(for: url).identity != expectedIdentity {
+                        throw SoundIsolationError.assetVerificationFailed(
+                            "The checkpoint file \(url.lastPathComponent) changed after verification."
+                        )
+                    }
+                    // The work looks at the table itself.
+                    // A caller that looked before it waited could miss a load that ended in between,
+                    // and then load a second copy of the weights.
+                    if let loaded = entries.withLock({ $0[key]?.runtime }) { return loaded }
+                    // MLX selects the file format by the path extension,
+                    // which the blob that a cache entry links to does not have.
+                    let runtime = try await load(url)
+                    // The key names the file that was at the location before the load, and MLX opened the location again.
+                    // Weights of another file must not go under this key, where a later stream would find them.
+                    guard Self.key(for: url) == key else {
+                        throw SoundIsolationError.assetVerificationFailed(
+                            "The checkpoint file \(url.lastPathComponent) changed while it was loaded."
+                        )
+                    }
+                    entries.withLock { $0[key]?.runtime = runtime }
+                    return runtime
                 }
-                // The work looks at the table itself.
-                // A caller that looked before it waited could miss a load that ended in between,
-                // and then load a second copy of the weights.
-                if let loaded = entries.withLock({ $0[key]?.runtime }) { return loaded }
-                // MLX selects the file format by the path extension,
-                // which the blob that a cache entry links to does not have.
-                let runtime = try await load(url)
-                // The key names the file that was at the location before the load, and MLX opened the location again.
-                // Weights of another file must not go under this key, where a later stream would find them.
-                guard Self.key(for: url) == key else {
-                    throw SoundIsolationError.assetVerificationFailed(
-                        "The checkpoint file \(url.lastPathComponent) changed while it was loaded."
-                    )
+            } catch {
+                // Prune idle entries after a failure so a failed unique path does not stay in the table.
+                entries.withLock { entries in
+                    if let entry = entries[key],
+                        entry.runtime == nil, !entry.load.isRunning, entry.load.callerCount == 0
+                    {
+                        entries[key] = nil
+                    }
                 }
-                entries.withLock { $0[key]?.runtime = runtime }
-                return runtime
+                throw error
             }
         }
 
@@ -281,6 +292,11 @@
         nonisolated static func entryCount(at url: URL) -> Int {
             let location = key(for: url).url
             return entries.withLock { entries in entries.keys.count { $0.url == location } }
+        }
+
+        /// The total number of entries in the table across all locations, for tests.
+        nonisolated static var totalEntryCount: Int {
+            entries.withLock(\.count)
         }
 
         /// The number of callers that wait for the load of a file, for tests.

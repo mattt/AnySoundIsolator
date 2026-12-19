@@ -112,6 +112,10 @@ actor AudioFileReader {
         self.queue = queue
     }
 
+    deinit {
+        file?.close()
+    }
+
     /// Reads the next block, or returns `nil` at the end of the file.
     ///
     /// The first call opens the file.
