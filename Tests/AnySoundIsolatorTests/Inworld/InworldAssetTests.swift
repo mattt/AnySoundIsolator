@@ -275,6 +275,51 @@
             }
         }
 
+        /// Cancelling or encountering a read error while checking an existing valid shared blob during installation
+        /// propagates the error without deleting the blob or publishing the snapshot.
+        @Test func cancellationAndReadErrorDuringExistingBlobHashPreserveValidBlob() async throws {
+            try await withTemporaryDirectory { root in
+                // 3 MiB spans multiple 1 MiB hash blocks so cancellation fires mid-hash.
+                let largeData = InworldFixture.bytes(3 << 20)
+                let checkpoint = InworldFixture.checkpoint(for: largeData)
+                let server = StubModelServer(files: [InworldFixture.path: largeData])
+                let store = server.makeStore(root: root)
+
+                let blob = store.blobURL(for: checkpoint)
+                let snapshot = store.fileURL(for: checkpoint)
+                try FileManager.default.createDirectory(
+                    at: blob.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try largeData.write(to: blob)
+                let beforeIdentity = try #require(InworldAssetStore.fileIdentity(blob))
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+
+                // 1. Cancel during the second hash (checking the existing shared blob after download).
+                let cancelled = Task {
+                    try await store.install(checkpoint) {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }
+                await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
+                #expect(InworldAssetStore.fileIdentity(blob) == beforeIdentity)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+
+                // 2. An I/O error while reading the existing shared blob also propagates without deleting the blob.
+                #expect(chmod(blob.path, 0) == 0)
+                defer { _ = chmod(blob.path, 0o600) }
+                await #expect(throws: (any Error).self) {
+                    _ = try await store.install(checkpoint)
+                }
+                #expect(chmod(blob.path, 0o600) == 0)
+                let afterIdentity = try #require(InworldAssetStore.fileIdentity(blob))
+                #expect(afterIdentity.device == beforeIdentity.device)
+                #expect(afterIdentity.number == beforeIdentity.number)
+                #expect(afterIdentity.size == beforeIdentity.size)
+                #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+            }
+        }
+
         @Test func fileThatAnotherToolCachedIsVerifiedWithoutADownload() async throws {
             try await withTemporaryDirectory { root in
                 let server = StubModelServer(files: [InworldFixture.path: data])

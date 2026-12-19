@@ -229,7 +229,10 @@
         /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)``, a download error,
         ///   a file system error, or `CancellationError`.
         @discardableResult
-        func install(_ checkpoint: InworldCheckpoint) async throws -> URL {
+        func install(
+            _ checkpoint: InworldCheckpoint,
+            onExistingBlobHashBlock: (@Sendable () -> Void)? = nil
+        ) async throws -> URL {
             let installation = installation(for: checkpoint)
             return try await installation.work.value { [self] in
                 let file = fileURL(for: checkpoint)
@@ -284,21 +287,33 @@
                 }
                 try Task.checkCancellation()
 
-                // If a corrupt blob already occupies `blobs/<sha256>`, remove it under the blob lock so
-                // `cache.storeFile` writes the verified download instead of keeping the corrupt blob.
+                // If a corrupt blob already occupies `blobs/<sha256>`, remove it under the blob lock only after
+                // confirming a size or digest mismatch and rechecking its identity. Propagate cancellation and I/O errors.
                 let expectedBlob = blobURL(for: checkpoint)
                 if FileManager.default.fileExists(atPath: expectedBlob.path) {
                     try await files.run { [self] in
+                        try Task.checkCancellation()
                         guard let lockFD = Self.tryAcquireCacheLock(for: expectedBlob, in: cache) else { return }
                         defer {
                             flock(lockFD, LOCK_UN)
                             close(lockFD)
                         }
-                        if (try? Self.verifyFile(at: expectedBlob, against: checkpoint)) == nil {
-                            try? FileManager.default.removeItem(at: expectedBlob)
+                        guard Self.fileIdentity(expectedBlob) != nil else { return }
+                        switch try Self.checkFile(
+                            at: expectedBlob,
+                            against: checkpoint,
+                            onBlock: onExistingBlobHashBlock
+                        ) {
+                        case .valid:
+                            break
+                        case .mismatch(_, let rejectedIdentity):
+                            if Self.fileIdentity(expectedBlob) == rejectedIdentity {
+                                try? FileManager.default.removeItem(at: expectedBlob)
+                            }
                         }
                     }
                 }
+                try Task.checkCancellation()
                 try await cache.storeFile(
                     at: tempURL,
                     repo: Self.repo(checkpoint),
@@ -362,59 +377,46 @@
 
         /// Verifies a standalone file's size and SHA-256 digest against `checkpoint`.
         private static func verifyFile(at file: URL, against checkpoint: InworldCheckpoint) throws -> FileIdentity {
-            guard Self.fileIdentity(file) != nil, let reader = try? FileHandle(forReadingFrom: file),
-                let identity = Self.fileIdentity(descriptor: reader.fileDescriptor)
-            else {
+            switch try checkFile(at: file, against: checkpoint) {
+            case .valid(let identity):
+                return identity
+            case .mismatch(let reason, _):
                 throw SoundIsolationError.assetVerificationFailed(
-                    "The model file \(checkpoint.path) could not be opened for verification."
+                    "The model file \(checkpoint.path) failed verification: \(reason)"
                 )
             }
-            defer { try? reader.close() }
-            guard identity.size == checkpoint.size else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The model file \(checkpoint.path) failed verification: "
-                        + "expected \(checkpoint.size) bytes, received \(identity.size) bytes."
-                )
-            }
-            let digest = try Self.sha256(of: reader)
-            guard Self.fileIdentity(descriptor: reader.fileDescriptor) == identity,
-                Self.fileIdentity(file) == identity
-            else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The model file \(checkpoint.path) changed while it was verified."
-                )
-            }
-            guard digest == checkpoint.sha256 else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The model file \(checkpoint.path) failed verification: "
-                        + "expected SHA-256 \(checkpoint.sha256), received \(digest)."
-                )
-            }
-            return identity
         }
 
-        /// Checks the size and the SHA-256 digest of the file in the cache.
+        /// Checks a regular file's size and SHA-256 digest against `checkpoint`.
         ///
-        /// The identity comes from the open file that is hashed, before and after the digest,
-        /// and the location must still name that file afterward.
-        /// A file that changes during the check throws without classifying as a confirmed mismatch.
-        private func verifyCachedFile(_ checkpoint: InworldCheckpoint) throws -> VerificationOutcome {
-            let file = fileURL(for: checkpoint)
-            guard Self.fileIdentity(file) != nil, let reader = try? FileHandle(forReadingFrom: file),
-                let identity = Self.fileIdentity(descriptor: reader.fileDescriptor)
-            else {
+        /// Propagates `CancellationError` and file-reading errors, and throws `.assetVerificationFailed`
+        /// when the file is absent, not regular, or changes during hashing, returning `.mismatch` only
+        /// for a confirmed size or digest mismatch.
+        private static func checkFile(
+            at file: URL,
+            against checkpoint: InworldCheckpoint,
+            onBlock: (@Sendable () -> Void)? = nil
+        ) throws -> VerificationOutcome {
+            try Task.checkCancellation()
+            guard Self.fileIdentity(file) != nil else {
                 throw SoundIsolationError.assetVerificationFailed(
                     "The model file \(checkpoint.path) is not in the cache at the pinned revision."
                 )
             }
+            let reader = try FileHandle(forReadingFrom: file)
             defer { try? reader.close() }
+            guard let identity = Self.fileIdentity(descriptor: reader.fileDescriptor) else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The model file \(checkpoint.path) could not be opened as a regular file."
+                )
+            }
             guard identity.size == checkpoint.size else {
                 return .mismatch(
                     reason: "expected \(checkpoint.size) bytes, received \(identity.size) bytes.",
                     identity: identity
                 )
             }
-            let digest = try Self.sha256(of: reader)
+            let digest = try Self.sha256(of: reader, onBlock: onBlock)
             guard Self.fileIdentity(descriptor: reader.fileDescriptor) == identity,
                 Self.fileIdentity(file) == identity
             else {
@@ -429,6 +431,15 @@
                 )
             }
             return .valid(identity)
+        }
+
+        /// Checks the size and the SHA-256 digest of the file in the cache.
+        ///
+        /// The identity comes from the open file that is hashed, before and after the digest,
+        /// and the location must still name that file afterward.
+        /// A file that changes during the check throws without classifying as a confirmed mismatch.
+        private func verifyCachedFile(_ checkpoint: InworldCheckpoint) throws -> VerificationOutcome {
+            try Self.checkFile(at: fileURL(for: checkpoint), against: checkpoint)
         }
 
         /// The cache-relative (unresolved) blob path for a checkpoint's expected SHA-256 digest.
@@ -541,7 +552,7 @@
         }
 
         /// The lowercase hexadecimal SHA-256 digest of an open file, from its current position to its end.
-        static func sha256(of reader: FileHandle) throws -> String {
+        static func sha256(of reader: FileHandle, onBlock: (@Sendable () -> Void)? = nil) throws -> String {
             var hasher = SHA256()
             // Each read returns an autoreleased buffer.
             // A pool for each block keeps the memory of the whole file from staying resident.
@@ -549,6 +560,7 @@
                 try Task.checkCancellation()
                 guard let block = try reader.read(upToCount: 1 << 20), !block.isEmpty else { return false }
                 hasher.update(data: block)
+                onBlock?()
                 return true
             }) {}
             return hasher.finalize().map { String(format: "%02x", $0) }.joined()
