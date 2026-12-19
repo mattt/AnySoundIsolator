@@ -251,6 +251,63 @@ import Testing
             guard let error = error as? SoundIsolationError else { return false }
             return error.kind == .unsupportedSound && error.context.debugDescription.contains("music")
         }
+
+        // An empty buffer or empty stream still rejects an unsupported sound before work.
+        await #expect {
+            _ = try await isolator.isolate(try TestAudio.buffer([[]]))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+
+        let iteratorCreations = Mutex(0)
+        let sourceReads = Mutex(0)
+        let emptySource = ObservedSource(
+            onMakeIterator: { iteratorCreations.withLock { $0 += 1 } },
+            onNext: {
+                sourceReads.withLock { $0 += 1 }
+                return nil
+            }
+        )
+        await #expect {
+            _ = try await TestAudio.collect(isolator.streamIsolation(of: emptySource))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+        #expect(iteratorCreations.withLock { $0 } == 0)
+        #expect(sourceReads.withLock { $0 } == 0)
+
+        // An idle stream rejects the sound immediately instead of waiting for input.
+        let (idleStream, continuation) = AsyncStream<AudioInput>.makeStream()
+        defer { continuation.finish() }
+        let idleReads = Mutex(0)
+        let countedIdle = CountedSource(base: idleStream) { idleReads.withLock { $0 += 1 } }
+        await #expect {
+            _ = try await TestAudio.collect(isolator.streamIsolation(of: countedIdle))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+        #expect(idleReads.withLock { $0 } == 0)
+
+        // Preparation also rejects an unsupported sound before offering a download.
+        await #expect {
+            _ = try await isolator.assetInstallationRequest()
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+    }
+
+    @Test func capabilitiesDescribeModelsAndWritableTypes() {
+        #expect(SoundIsolator.writableFileExtensions == ["wav", "caf", "m4a"])
+        let system = SystemSoundIsolationModel().capabilities
+        #expect(system.sounds == [.voice])
+        #expect(system.nativeSampleRates.requiresRuntimeProbe)
+        #expect(system.nativeSampleRates.fixedSampleRate == nil)
+        #expect(!system.resamplesOtherSampleRates)
+        #expect(system.nativeChannels.acceptsNatively(1))
+        #expect(system.nativeChannels.acceptsNatively(2))
+        #expect(!system.nativeChannels.acceptsNatively(3))
+        #expect(system.supportsChannelPolicy)
+        #expect(SoundIsolator().capabilities == system)
     }
 
     // MARK: - Values that a caller or an engine supplies
@@ -570,6 +627,28 @@ struct MalformedModel: SoundIsolationModel {
 actor Counter {
     var value = 0
     func increment() { value += 1 }
+}
+
+/// A source that records both iterator creation and reads.
+struct ObservedSource: AsyncSequence {
+    typealias Element = AudioInput
+    typealias Failure = any Error
+
+    let onMakeIterator: @Sendable () -> Void
+    let onNext: @Sendable () async throws -> AudioInput?
+
+    func makeAsyncIterator() -> Iterator {
+        onMakeIterator()
+        return Iterator(onNext: onNext)
+    }
+
+    struct Iterator: AsyncIteratorProtocol {
+        let onNext: @Sendable () async throws -> AudioInput?
+
+        mutating func next() async throws -> AudioInput? {
+            try await onNext()
+        }
+    }
 }
 
 /// A source that reports each request for input before it waits for its base.

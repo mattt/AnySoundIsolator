@@ -43,23 +43,39 @@ where Source.Element == AudioInput {
     let options: IsolationOptions
 
     /// Creates an iterator with a new executor that reads the source from its start.
+    ///
+    /// Creation of the source's iterator is deferred until the first call to ``AsyncIterator/next(isolation:)``
+    /// passes cancellation and capability checks.
     public func makeAsyncIterator() -> AsyncIterator {
         AsyncIterator(
-            source: source.makeAsyncIterator(),
+            sourceSequence: source,
+            model: model,
+            sound: sound,
             pipeline: IsolationPipeline(model: model, sound: sound, options: options)
         )
     }
 
     /// Reads the source and returns isolated sound as it becomes ready.
     public struct AsyncIterator: AsyncIteratorProtocol {
-        private var source: Source.AsyncIterator
+        private var sourceSequence: Source?
+        private var source: Source.AsyncIterator?
+        private let model: any SoundIsolationModel
+        private let sound: SoundIsolator.Sound
         private let pipeline: IsolationPipeline
         private var intake = Intake()
         private var ready: [IsolatedSamples] = []
+        private var hasValidated = false
         private var isFinished = false
 
-        init(source: Source.AsyncIterator, pipeline: IsolationPipeline) {
-            self.source = source
+        init(
+            sourceSequence: Source,
+            model: any SoundIsolationModel,
+            sound: SoundIsolator.Sound,
+            pipeline: IsolationPipeline
+        ) {
+            self.sourceSequence = sourceSequence
+            self.model = model
+            self.sound = sound
             self.pipeline = pipeline
         }
 
@@ -75,7 +91,13 @@ where Source.Element == AudioInput {
                 while ready.isEmpty {
                     guard !isFinished else { return nil }
                     try Task.checkCancellation()
-                    let input = try await source.next(isolation: actor)
+                    if !hasValidated {
+                        try model.validateSound(sound)
+                        hasValidated = true
+                        source = sourceSequence?.makeAsyncIterator()
+                        sourceSequence = nil
+                    }
+                    let input = try await source?.next(isolation: actor)
                     // A source such as `AsyncStream` returns `nil` when its task is cancelled.
                     // That is not the end of the input, so do not flush the engine.
                     try Task.checkCancellation()
@@ -96,6 +118,8 @@ where Source.Element == AudioInput {
                 // A failure is the end of the stream.
                 isFinished = true
                 ready = []
+                sourceSequence = nil
+                source = nil
                 throw error
             }
         }

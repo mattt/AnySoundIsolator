@@ -142,6 +142,17 @@
             self.store = store
         }
 
+        /// Voice only, natively mono at 48 kHz for the built-in checkpoint, with automatic resampling and channel policy.
+        public var capabilities: SoundIsolationCapabilities {
+            SoundIsolationCapabilities(
+                sounds: [.voice],
+                nativeSampleRates: assets == .builtIn ? .fixed(48_000) : .runtimeDetermined,
+                nativeChannels: .exact(1),
+                resamplesOtherSampleRates: true,
+                supportsChannelPolicy: true
+            )
+        }
+
         /// The attribution and license of the model, for an app to show.
         public var attribution: String {
             """
@@ -240,11 +251,7 @@
         ///   when the file is not the offline checkpoint.
         public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
             // The isolator checks the sound before it asks; a direct caller may not.
-            guard supportedSounds.contains(request.sound) else {
-                throw SoundIsolationError.unsupportedSound(
-                    "The model cannot isolate the sound \"\(request.sound.rawValue)\"."
-                )
-            }
+            try validateSound(request.sound)
             switch availability {
             case .available:
                 break

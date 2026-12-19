@@ -270,7 +270,15 @@
             #expect(model.checkpoint.path == "denoiser.safetensors")
             #expect(model.checkpoint.revision.count == 40)
             #expect(model.checkpoint.sha256 == "647335a6aeb4dc706b895532c209d51e0e84a4849d17b339f00d4392a050ae53")
-            #expect(model.supportedSounds == [.voice])
+            #expect(model.capabilities.sounds == [.voice])
+            #expect(model.capabilities.nativeSampleRates == .fixed(48_000))
+            #expect(model.capabilities.nativeChannels == .exact(1))
+            #expect(model.capabilities.resamplesOtherSampleRates)
+            #expect(model.capabilities.supportsChannelPolicy)
+
+            let customFile = InworldSoundIsolationModel(assets: .file(URL(fileURLWithPath: "/tmp/custom.safetensors")))
+            #expect(customFile.capabilities.nativeSampleRates.requiresRuntimeProbe)
+            #expect(customFile.capabilities.resamplesOtherSampleRates)
         }
 
         // MARK: - Cache location

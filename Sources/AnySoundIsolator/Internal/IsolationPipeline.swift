@@ -100,11 +100,7 @@ actor IsolationPipeline {
     private func configure(sampleRate: Double, channelCount: Int) async throws {
         // Check the format before a model or a conversion reads it.
         _ = try PCM.floatFormat(sampleRate: sampleRate, channelCount: channelCount)
-        guard model.supportedSounds.contains(sound) else {
-            throw SoundIsolationError.unsupportedSound(
-                "The model cannot isolate the sound \"\(sound.rawValue)\"."
-            )
-        }
+        try model.validateSound(sound)
         let request = SoundIsolationRequest(sound: sound, sampleRate: sampleRate, channelCount: channelCount)
         var executors: [any SoundIsolationExecutor]
         do {

@@ -177,7 +177,7 @@ enum AudioFile {
     }
 
     /// The path extensions of the file types that the isolator writes.
-    static let writableExtensions: Set<String> = ["wav", "caf", "m4a"]
+    static var writableExtensions: Set<String> { SoundIsolator.writableFileExtensions }
 
     /// Checks a destination before any file is opened,
     /// and returns the location that the output replaces.

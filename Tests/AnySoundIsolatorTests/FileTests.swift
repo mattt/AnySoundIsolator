@@ -185,10 +185,31 @@ import Testing
 
         let voice = directory.appending(path: "voice.wav")
         let background = directory.appending(path: "background.wav")
-        await #expect(throws: SoundIsolationError.self) {
+        await #expect {
             try await isolator.isolate(contentsOf: source, to: voice, background: background)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
         }
         #expect(try Self.names(in: directory) == ["source.wav"])
+
+        // A missing source or an empty source still rejects an unsupported sound and preserves existing files.
+        let existing = Data("Keep me.".utf8)
+        try existing.write(to: voice)
+        let empty = directory.appending(path: "empty.wav")
+        try TestAudio.write([[]], to: empty)
+        await #expect {
+            try await isolator.isolate(contentsOf: empty, to: voice)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+        await #expect {
+            try await isolator.isolate(contentsOf: directory.appending(path: "missing.wav"), to: voice)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+        #expect(try Data(contentsOf: voice) == existing)
+        try FileManager.default.removeItem(at: voice)
+        try FileManager.default.removeItem(at: empty)
 
         // An output type that the isolator cannot write is an error before any work.
         await #expect {

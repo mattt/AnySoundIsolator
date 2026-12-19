@@ -67,6 +67,12 @@ public struct SoundIsolator: Sendable {
         self.sound = sound
     }
 
+    /// The lowercase path extensions of the audio file types that ``isolate(contentsOf:to:background:options:progress:)`` can write.
+    public static let writableFileExtensions: Set<String> = ["wav", "caf", "m4a"]
+
+    /// The capabilities of the isolator's model.
+    public var capabilities: SoundIsolationCapabilities { model.capabilities }
+
     /// Whether the model is ready to isolate sound.
     public var isAvailable: Bool { model.isAvailable }
 
@@ -82,8 +88,10 @@ public struct SoundIsolator: Sendable {
     /// }
     /// ```
     ///
-    /// - Throws: A ``SoundIsolationError`` when the model cannot run on this device.
+    /// - Throws: A ``SoundIsolationError`` when the model does not support ``sound``
+    ///   or cannot run on this device.
     public func assetInstallationRequest() async throws -> AssetInstallationRequest? {
+        try model.validateSound(sound)
         do {
             return try await model.assetInstallationRequest()
         } catch {
@@ -136,6 +144,8 @@ public struct SoundIsolator: Sendable {
         options: IsolationOptions = IsolationOptions(),
         progress: Progress? = nil
     ) async throws {
+        // Check the sound before validating or opening any file.
+        try model.validateSound(sound)
         // Check every location before any file is opened or created.
         let isolatedLocation = try AudioFile.destination(destination)
         let backgroundLocation = try background.map { try AudioFile.destination($0) }
@@ -240,6 +250,7 @@ public struct SoundIsolator: Sendable {
         options: IsolationOptions = IsolationOptions()
     ) async throws -> IsolatedAudio {
         try Task.checkCancellation()
+        try model.validateSound(sound)
         var intake = Intake()
         let samples = try intake.samples(from: buffer)
         let sampleRate = buffer.format.sampleRate

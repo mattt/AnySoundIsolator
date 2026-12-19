@@ -20,10 +20,10 @@ public protocol SoundIsolationModel: Sendable {
     /// Whether the model is ready to isolate sound.
     var availability: Availability<UnavailableReason> { get }
 
-    /// The sounds that the model can isolate.
+    /// The sounds, native audio format rules, and automatic conversions that the model supports.
     ///
-    /// The default is voice only.
-    var supportedSounds: Set<SoundIsolator.Sound> { get }
+    /// The default accepts voice at any valid format, with resampling and channel policy conversions.
+    var capabilities: SoundIsolationCapabilities { get }
 
     /// Returns a request that installs the model's assets,
     /// or `nil` when the model needs none or they are installed.
@@ -51,8 +51,8 @@ public protocol SoundIsolationModel: Sendable {
 }
 
 extension SoundIsolationModel {
-    /// Voice only.
-    public var supportedSounds: Set<SoundIsolator.Sound> { [.voice] }
+    /// Voice only, at any valid format, with resampling and channel policy conversions.
+    public var capabilities: SoundIsolationCapabilities { SoundIsolationCapabilities() }
 
     /// Returns `nil`, for a model that needs no assets.
     public func assetInstallationRequest() async throws -> AssetInstallationRequest? { nil }
@@ -64,6 +64,147 @@ extension SoundIsolationModel {
         } else {
             return false
         }
+    }
+
+    /// Rejects a sound that the model does not list in ``capabilities``.
+    func validateSound(_ sound: SoundIsolator.Sound) throws {
+        guard capabilities.sounds.contains(sound) else {
+            throw SoundIsolationError.unsupportedSound(
+                "The model cannot isolate the sound \"\(sound.rawValue)\"."
+            )
+        }
+    }
+}
+
+/// The sounds, native audio format rules, and automatic conversions that a sound isolation model supports.
+///
+/// The isolator checks ``sounds`` before preparing assets, opening files, converting buffers,
+/// or reading from a stream, and throws a ``SoundIsolationError`` with kind
+/// ``SoundIsolationError/Kind/unsupportedSound`` when the requested sound is absent.
+public struct SoundIsolationCapabilities: Sendable, Hashable {
+    /// How a model's engine accepts sample rates before resampling.
+    public struct SampleRateSupport: Sendable, Hashable {
+        enum Storage: Sendable, Hashable {
+            case any
+            case fixed(Double)
+            case range(ClosedRange<Double>)
+            case set(Set<Double>)
+            case runtimeDetermined
+        }
+
+        let storage: Storage
+
+        private init(_ storage: Storage) {
+            self.storage = storage
+        }
+
+        /// The engine accepts any valid PCM sample rate natively.
+        public static let any = SampleRateSupport(.any)
+
+        /// The engine runs at one native sample rate, in hertz.
+        public static func fixed(_ sampleRate: Double) -> SampleRateSupport {
+            SampleRateSupport(.fixed(sampleRate))
+        }
+
+        /// The engine accepts native sample rates in a closed range, in hertz.
+        public static func range(_ rates: ClosedRange<Double>) -> SampleRateSupport {
+            SampleRateSupport(.range(rates))
+        }
+
+        /// The engine accepts a fixed set of native sample rates, in hertz.
+        public static func set(_ rates: Set<Double>) -> SampleRateSupport {
+            SampleRateSupport(.set(rates))
+        }
+
+        /// The engine accepts sample rates determined at run time, such as by probing an audio unit.
+        public static let runtimeDetermined = SampleRateSupport(.runtimeDetermined)
+
+        /// The fixed native sample rate, when the engine runs at a single rate.
+        public var fixedSampleRate: Double? {
+            if case .fixed(let rate) = storage { return rate }
+            return nil
+        }
+
+        /// Whether sample-rate support is determined by probing the engine at run time.
+        public var requiresRuntimeProbe: Bool {
+            if case .runtimeDetermined = storage { return true }
+            return false
+        }
+    }
+
+    /// How a model's engine accepts channel counts natively.
+    public struct ChannelSupport: Sendable, Hashable {
+        enum Storage: Sendable, Hashable {
+            case any
+            case exact(Int)
+            case range(ClosedRange<Int>)
+        }
+
+        let storage: Storage
+
+        private init(_ storage: Storage) {
+            self.storage = storage
+        }
+
+        /// The engine accepts any valid channel count natively.
+        public static let any = ChannelSupport(.any)
+
+        /// The engine accepts one native channel count, such as `1` for mono.
+        public static func exact(_ count: Int) -> ChannelSupport {
+            ChannelSupport(.exact(count))
+        }
+
+        /// The engine accepts a closed range of native channel counts, such as `1 ... 2` for mono and stereo.
+        public static func range(_ counts: ClosedRange<Int>) -> ChannelSupport {
+            ChannelSupport(.range(counts))
+        }
+
+        /// Whether the engine accepts `channelCount` natively without downmix or per-channel splitting.
+        public func acceptsNatively(_ channelCount: Int) -> Bool {
+            guard channelCount >= 1 else { return false }
+            switch storage {
+            case .any: return true
+            case .exact(let count): return channelCount == count
+            case .range(let range): return range.contains(channelCount)
+            }
+        }
+    }
+
+    /// The sounds that the model can isolate.
+    public var sounds: Set<SoundIsolator.Sound>
+
+    /// The sample rates that the model's engine processes natively.
+    public var nativeSampleRates: SampleRateSupport
+
+    /// The channel counts that the model's engine processes natively.
+    public var nativeChannels: ChannelSupport
+
+    /// Whether the isolator automatically resamples other sample rates to and from the engine's native rate.
+    public var resamplesOtherSampleRates: Bool
+
+    /// Whether ``IsolationOptions/channelPolicy`` applies when the input has more channels than the engine takes natively.
+    public var supportsChannelPolicy: Bool
+
+    /// Creates capabilities.
+    ///
+    /// - Parameters:
+    ///   - sounds: The sounds that the model can isolate.
+    ///   - nativeSampleRates: The sample rates that the engine processes natively.
+    ///   - nativeChannels: The channel counts that the engine processes natively.
+    ///   - resamplesOtherSampleRates: Whether the isolator resamples other sample rates for this model.
+    ///   - supportsChannelPolicy: Whether ``IsolationOptions/channelPolicy`` applies to extra channels.
+    public init(
+        sounds: Set<SoundIsolator.Sound> = [.voice],
+        nativeSampleRates: SampleRateSupport = .any,
+        nativeChannels: ChannelSupport = .any,
+        resamplesOtherSampleRates: Bool = true,
+        supportsChannelPolicy: Bool = true
+    ) {
+        self.sounds = sounds
+        self.nativeSampleRates = nativeSampleRates
+        self.nativeChannels = nativeChannels
+        self.resamplesOtherSampleRates = resamplesOtherSampleRates
+        self.supportsChannelPolicy = supportsChannelPolicy
     }
 }
 

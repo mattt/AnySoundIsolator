@@ -102,6 +102,17 @@ public struct SystemSoundIsolationModel: SoundIsolationModel {
         SoundIsolationUnit.isInstalled ? .available : .unavailable(.audioUnitNotFound)
     }
 
+    /// Voice only, at sample rates probed by the audio unit, with native mono and stereo support.
+    public var capabilities: SoundIsolationCapabilities {
+        SoundIsolationCapabilities(
+            sounds: [.voice],
+            nativeSampleRates: .runtimeDetermined,
+            nativeChannels: .range(1 ... 2),
+            resamplesOtherSampleRates: false,
+            supportsChannelPolicy: true
+        )
+    }
+
     /// Makes an executor that runs one audio unit at the input's sample rate.
     ///
     /// The executor takes the input's channels when there are one or two, and one channel otherwise.
@@ -114,11 +125,7 @@ public struct SystemSoundIsolationModel: SoundIsolationModel {
     ///   when the unit fails to start for a format that it accepts.
     public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
         // The isolator checks the sound before it asks; a direct caller may not.
-        guard supportedSounds.contains(request.sound) else {
-            throw SoundIsolationError.unsupportedSound(
-                "The model cannot isolate the sound \"\(request.sound.rawValue)\"."
-            )
-        }
+        try validateSound(request.sound)
         guard SoundIsolationUnit.isInstalled else {
             throw SoundIsolationError.unavailableModel(
                 "This system has no sound isolation audio unit."

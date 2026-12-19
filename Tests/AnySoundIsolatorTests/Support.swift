@@ -447,7 +447,13 @@ struct StandInModel: SoundIsolationModel {
     var afterFinish: (@Sendable () async -> Void)? = nil
 
     var availability: Availability<Never> { .available }
-    var supportedSounds: Set<SoundIsolator.Sound> { sounds }
+    var capabilities: SoundIsolationCapabilities {
+        SoundIsolationCapabilities(
+            sounds: sounds,
+            nativeSampleRates: sampleRate.map { .fixed($0) } ?? .any,
+            nativeChannels: channelCount.map { .exact($0) } ?? .any
+        )
+    }
 
     func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
         if let failure { throw failure }
