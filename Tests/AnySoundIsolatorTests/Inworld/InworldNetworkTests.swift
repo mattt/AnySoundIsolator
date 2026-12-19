@@ -423,9 +423,44 @@
                 let failingURL = directory.appending(path: "failing.safetensors")
                 try Data([1]).write(to: failingURL)
                 await #expect(throws: LoadFailure.self) {
-                    _ = try await InworldRuntime.shared(contentsOf: failingURL) { _ in throw LoadFailure() }
+                    _ = try await InworldRuntime.shared(contentsOf: failingURL, load: { _ in throw LoadFailure() })
                 }
                 #expect(InworldRuntime.entryCount(at: failingURL) == 0)
+            }
+        }
+
+        /// Pausing a caller between table lookup and `SharedWork` registration does not allow another path's
+        /// pruning pass to evict the reserved entry and cause a duplicate load.
+        @Test func reservedRuntimeEntryIsNotPrunedBeforeRegistration() async throws {
+            try await withTemporaryDirectory { directory in
+                let firstURL = directory.appending(path: "first.safetensors")
+                let secondURL = directory.appending(path: "second.safetensors")
+                try Data([1]).write(to: firstURL)
+                try Data([2]).write(to: secondURL)
+
+                let firstLoads = Mutex(0)
+                let loadFirst: @Sendable (URL) async throws -> InworldRuntime = { _ in
+                    firstLoads.withLock { $0 += 1 }
+                    return await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { $0 }
+                }
+                let loadSecond: @Sendable (URL) async throws -> InworldRuntime = { _ in
+                    await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { $0 }
+                }
+
+                // While caller X is paused between reserving its entry and calling `work.value`,
+                // caller Y looks up a different path and triggers pruning across all paths.
+                let first = try await InworldRuntime.shared(
+                    contentsOf: firstURL,
+                    beforeWaiting: {
+                        let other = try? await InworldRuntime.shared(contentsOf: secondURL, load: loadSecond)
+                        withExtendedLifetime(other) {}
+                    },
+                    load: loadFirst
+                )
+                // Because X's entry stayed reserved, its loaded runtime was stored and reused by the next caller.
+                let reused = try await InworldRuntime.shared(contentsOf: firstURL, load: loadFirst)
+                #expect(reused === first)
+                #expect(firstLoads.withLock { $0 } == 1)
             }
         }
 

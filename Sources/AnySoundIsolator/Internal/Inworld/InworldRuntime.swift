@@ -195,6 +195,12 @@
         private struct Entry {
             weak var runtime: InworldRuntime?
             let load = SharedWork<InworldRuntime>()
+            /// Callers that have selected this entry under the table lock and have not yet returned or thrown.
+            var reservations = 0
+
+            var isIdle: Bool {
+                runtime == nil && reservations == 0 && !load.isRunning && load.callerCount == 0
+            }
         }
 
         /// A checkpoint file: its location and the identity of the file that is there.
@@ -221,12 +227,14 @@
         /// - Parameters:
         ///   - url: The checkpoint file.
         ///   - expectedIdentity: When non-nil, the verified identity that the file must match before reuse or loading.
+        ///   - beforeWaiting: Optional test hook run after reserving the entry and before joining `SharedWork`.
         ///   - load: Loads the file. Tests replace it.
         /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/assetVerificationFailed``
         ///   when the file does not match `expectedIdentity` or changes during the load, or the error of the load.
         nonisolated static func shared(
             contentsOf url: URL,
             expectedIdentity: InworldAssetStore.FileIdentity? = nil,
+            beforeWaiting: (@Sendable () async -> Void)? = nil,
             load: @escaping @Sendable (URL) async throws -> InworldRuntime = load(contentsOf:)
         ) async throws -> InworldRuntime {
             let key = key(for: url)
@@ -236,50 +244,51 @@
                 )
             }
             let work = entries.withLock { entries in
-                // Remove idle entries across all locations so unique temporary URLs do not accumulate.
-                for (other, entry) in entries where other != key {
-                    if entry.runtime == nil, !entry.load.isRunning, entry.load.callerCount == 0 {
-                        entries[other] = nil
-                    }
+                // Remove idle, unreserved entries across all locations so unique temporary URLs do not accumulate.
+                for (other, entry) in entries where other != key && entry.isIdle {
+                    entries[other] = nil
                 }
-                let entry = entries[key] ?? Entry()
+                var entry = entries[key] ?? Entry()
+                entry.reservations += 1
                 entries[key] = entry
                 return entry.load
             }
-            do {
-                return try await work.value {
-                    if let expectedIdentity, Self.key(for: url).identity != expectedIdentity {
-                        throw SoundIsolationError.assetVerificationFailed(
-                            "The checkpoint file \(url.lastPathComponent) changed after verification."
-                        )
-                    }
-                    // The work looks at the table itself.
-                    // A caller that looked before it waited could miss a load that ended in between,
-                    // and then load a second copy of the weights.
-                    if let loaded = entries.withLock({ $0[key]?.runtime }) { return loaded }
-                    // MLX selects the file format by the path extension,
-                    // which the blob that a cache entry links to does not have.
-                    let runtime = try await load(url)
-                    // The key names the file that was at the location before the load, and MLX opened the location again.
-                    // Weights of another file must not go under this key, where a later stream would find them.
-                    guard Self.key(for: url) == key else {
-                        throw SoundIsolationError.assetVerificationFailed(
-                            "The checkpoint file \(url.lastPathComponent) changed while it was loaded."
-                        )
-                    }
-                    entries.withLock { $0[key]?.runtime = runtime }
-                    return runtime
-                }
-            } catch {
-                // Prune idle entries after a failure so a failed unique path does not stay in the table.
+            defer {
                 entries.withLock { entries in
-                    if let entry = entries[key],
-                        entry.runtime == nil, !entry.load.isRunning, entry.load.callerCount == 0
-                    {
+                    guard var entry = entries[key] else { return }
+                    entry.reservations = max(0, entry.reservations - 1)
+                    if entry.isIdle {
                         entries[key] = nil
+                    } else {
+                        entries[key] = entry
                     }
                 }
-                throw error
+            }
+            if let beforeWaiting {
+                await beforeWaiting()
+            }
+            return try await work.value {
+                if let expectedIdentity, Self.key(for: url).identity != expectedIdentity {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The checkpoint file \(url.lastPathComponent) changed after verification."
+                    )
+                }
+                // The work looks at the table itself.
+                // A caller that looked before it waited could miss a load that ended in between,
+                // and then load a second copy of the weights.
+                if let loaded = entries.withLock({ $0[key]?.runtime }) { return loaded }
+                // MLX selects the file format by the path extension,
+                // which the blob that a cache entry links to does not have.
+                let runtime = try await load(url)
+                // The key names the file that was at the location before the load, and MLX opened the location again.
+                // Weights of another file must not go under this key, where a later stream would find them.
+                guard Self.key(for: url) == key else {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The checkpoint file \(url.lastPathComponent) changed while it was loaded."
+                    )
+                }
+                entries.withLock { $0[key]?.runtime = runtime }
+                return runtime
             }
         }
 
