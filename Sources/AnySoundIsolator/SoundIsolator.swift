@@ -160,14 +160,24 @@ public struct SoundIsolator: Sendable {
         )
     }
 
-    /// Internal entry point with test hooks run after header validation and right after closing staged files.
-    func isolate(
+    /// The entry point with hooks for tests, which the `silence` command also uses in debug builds.
+    ///
+    /// Each hook runs in the caller's task, so it can read the task's cancellation.
+    ///
+    /// - Parameters:
+    ///   - afterHeaderValidation: Runs after the source's header is checked and before any file is created.
+    ///   - afterStaging: Runs after every temporary file is created and before any audio is read.
+    ///   - afterWrite: Runs after each piece of audio is written to the temporary files.
+    ///   - afterClose: Runs after the temporary files are closed and before the last cancellation check.
+    package func isolate(
         contentsOf source: URL,
         to destination: URL,
         background: URL? = nil,
         options: IsolationOptions = IsolationOptions(),
         progress: Progress? = nil,
         afterHeaderValidation: (@Sendable () -> Void)? = nil,
+        afterStaging: (@Sendable () -> Void)? = nil,
+        afterWrite: (@Sendable () -> Void)? = nil,
         afterClose: (@Sendable () -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
@@ -218,6 +228,7 @@ public struct SoundIsolator: Sendable {
             staged.append(isolatedFile)
             let backgroundFile = try backgroundLocation.map { try StagedAudioFile(destination: $0, format: format) }
             if let backgroundFile { staged.append(backgroundFile) }
+            afterStaging?()
             // Read blocks from the same open file whose header was validated above.
             let fileBuffers = AudioFileBuffers(reader: reader, url: source)
             let stream = IsolationStream(
@@ -232,6 +243,7 @@ public struct SoundIsolator: Sendable {
                 try backgroundFile?.write(audio.background())
                 progress?.completedUnitCount =
                     audio.framePosition + AVAudioFramePosition(audio.isolatedStorage.frameLength)
+                afterWrite?()
             }
             try Task.checkCancellation()
             // Close each file before its move, so that its header is written.

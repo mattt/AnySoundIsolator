@@ -1,6 +1,7 @@
 import AnySoundIsolator
 import ArgumentParser
 import Foundation
+import Synchronization
 
 struct Isolate: CancellableCommand {
     static let configuration = CommandConfiguration(
@@ -36,16 +37,57 @@ struct Isolate: CancellableCommand {
         let progress = Progress()
         let clock = ContinuousClock()
         let started = clock.now
-        try await model.isolator().isolate(
-            contentsOf: URL(fileURLWithPath: input),
-            to: URL(fileURLWithPath: output),
-            background: background.map { URL(fileURLWithPath: $0) },
-            options: IsolationOptions(channelPolicy: channelPolicy),
-            progress: progress
-        )
+        #if DEBUG
+            try await model.isolator().isolate(
+                contentsOf: URL(fileURLWithPath: input),
+                to: URL(fileURLWithPath: output),
+                background: background.map { URL(fileURLWithPath: $0) },
+                options: IsolationOptions(channelPolicy: channelPolicy),
+                progress: progress,
+                afterStaging: DebugHold.hook(named: "SILENCE_STAGED_HOLD_FILE"),
+                afterWrite: DebugHold.hook(named: "SILENCE_WRITING_HOLD_FILE")
+            )
+        #else
+            try await model.isolator().isolate(
+                contentsOf: URL(fileURLWithPath: input),
+                to: URL(fileURLWithPath: output),
+                background: background.map { URL(fileURLWithPath: $0) },
+                options: IsolationOptions(channelPolicy: channelPolicy),
+                progress: progress
+            )
+        #endif
         let elapsed = clock.now - started
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         let message = String(format: "Isolated %lld frames in %.2f s.\n", progress.completedUnitCount, seconds)
         FileHandle.standardError.write(Data(message.utf8))
     }
 }
+
+#if DEBUG
+    /// A point where the command stops for a test, in debug builds only.
+    ///
+    /// A test that sends a signal at a point in the work cannot rely on how long the work takes:
+    /// on a busy machine, the command can finish before the test's task runs.
+    /// The test names a file in an environment variable. At the point, the command creates the file
+    /// and then waits until its task is cancelled, which the signal does.
+    enum DebugHold {
+        /// Returns a hook for the point that an environment variable names, or `nil` when the variable is not set.
+        ///
+        /// The hook acts the first time that it runs. It must run in the command's task.
+        /// The wait ends without cancellation after 120 seconds, the time limit of the test suite.
+        static func hook(named variable: String) -> (@Sendable () -> Void)? {
+            guard let path = ProcessInfo.processInfo.environment[variable] else { return nil }
+            let hasRun = Mutex(false)
+            return {
+                let isFirst = hasRun.withLock { hasRun in
+                    defer { hasRun = true }
+                    return !hasRun
+                }
+                guard isFirst else { return }
+                FileManager.default.createFile(atPath: path, contents: nil)
+                let deadline = ContinuousClock.now + .seconds(120)
+                while !Task.isCancelled && ContinuousClock.now < deadline { usleep(5_000) }
+            }
+        }
+    }
+#endif

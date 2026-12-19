@@ -93,92 +93,106 @@
             }
         #endif
 
-        /// Sending SIGINT or SIGTERM as soon as staging starts cancels cleanly, prints "Cancelled.",
-        /// exits with status 130, removes temporary files, and preserves both existing destinations.
-        @Test(arguments: [SIGINT, SIGTERM])
-        func signalDuringStartupCancelsCleanly(signal: Int32) async throws {
-            let directory = try TestAudio.temporaryDirectory()
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let source = directory.appending(path: "source.caf")
-            let voice = directory.appending(path: "voice.wav")
-            let background = directory.appending(path: "background.wav")
-            let existingVoice = Data("Existing voice file.".utf8)
-            let existingBackground = Data("Existing background file.".utf8)
-            try existingVoice.write(to: voice)
-            try existingBackground.write(to: background)
-
-            // 4 channels with perChannel gives plenty of startup and processing time before completion.
-            let channel = TestAudio.voice(seconds: 20, sampleRate: 48_000)
-            try TestAudio.write([channel, channel, channel, channel], to: source)
-
-            let (process, output, errors, exit) = try Self.startSilence(arguments: [
-                "isolate", source.path, voice.path, "--background", background.path, "--channel-policy", "perChannel",
-            ])
-            defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
-
-            // Wait until the first temporary file appears (right after signal handlers are installed and staging starts).
-            try await waitUntil("temporary files are staged", limit: .seconds(20)) {
-                !Self.temporaryFiles(in: directory).isEmpty || !process.isRunning
+        #if DEBUG
+            /// A signal after the temporary files are created and before any audio is read cancels cleanly:
+            /// the command prints "Cancelled.", exits with status 130, removes the temporary files,
+            /// and keeps both existing destinations.
+            ///
+            /// The command stops at that point until the signal, so the test does not depend on
+            /// how long the isolation takes.
+            @Test(arguments: [SIGINT, SIGTERM])
+            func signalDuringStartupCancelsCleanly(signal: Int32) async throws {
+                try await Self.expectCleanCancellation(
+                    signal: signal,
+                    holdVariable: "SILENCE_STAGED_HOLD_FILE",
+                    atHold: { temporaryFiles in
+                        // Both files are staged, and neither has more than its header.
+                        #expect(temporaryFiles.count == 2)
+                    }
+                )
             }
-            try #require(process.isRunning)
-            kill(process.processIdentifier, signal)
-            await Self.waitForExit(of: process, exit)
 
-            #expect(process.terminationReason == .exit)
-            #expect(process.terminationStatus == 130)
-            let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            #expect(stderr == "Cancelled.\n")
-            #expect(stdout.isEmpty)
-            #expect(try Self.names(in: directory) == ["background.wav", "source.caf", "voice.wav"])
-            #expect(try Data(contentsOf: voice) == existingVoice)
-            #expect(try Data(contentsOf: background) == existingBackground)
-        }
+            /// A signal after the first piece of audio is written cancels cleanly, with the same results.
+            ///
+            /// The command stops after that write until the signal, and more of the input remains.
+            @Test(arguments: [SIGINT, SIGTERM])
+            func signalWhileWritingCancelsCleanly(signal: Int32) async throws {
+                try await Self.expectCleanCancellation(
+                    signal: signal,
+                    holdVariable: "SILENCE_WRITING_HOLD_FILE",
+                    atHold: { temporaryFiles in
+                        #expect(temporaryFiles.count == 2)
+                        // The audio file buffers its writes, so the size on disk can trail the write.
+                        try await waitUntil("a temporary file has audio data") {
+                            temporaryFiles.contains { Self.size(of: $0) > 4_096 }
+                        }
+                    }
+                )
+            }
 
-        /// Sending SIGINT or SIGTERM while `silence` is actively writing blocks cancels cleanly,
-        /// exits with status 130, removes temporary files, and preserves both existing destinations.
-        @Test(arguments: [SIGINT, SIGTERM])
-        func signalWhileWritingCancelsCleanly(signal: Int32) async throws {
-            let directory = try TestAudio.temporaryDirectory()
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let source = directory.appending(path: "source.caf")
-            let voice = directory.appending(path: "voice.wav")
-            let background = directory.appending(path: "background.wav")
-            let existingVoice = Data("Existing voice file.".utf8)
-            let existingBackground = Data("Existing background file.".utf8)
-            try existingVoice.write(to: voice)
-            try existingBackground.write(to: background)
+            /// Starts an isolation that stops at a point, sends a signal there, and checks the cancellation.
+            ///
+            /// - Parameters:
+            ///   - signal: The signal to send.
+            ///   - holdVariable: The environment variable that names the point where the command stops.
+            ///   - atHold: Checks the temporary files while the command is stopped.
+            private static func expectCleanCancellation(
+                signal: Int32,
+                holdVariable: String,
+                atHold: ([URL]) async throws -> Void
+            ) async throws {
+                let directory = try TestAudio.temporaryDirectory()
+                defer { try? FileManager.default.removeItem(at: directory) }
+                // The marker has a directory of its own, so that the output directory holds only audio files.
+                let markers = try TestAudio.temporaryDirectory()
+                defer { try? FileManager.default.removeItem(at: markers) }
+                let holdFile = markers.appending(path: "hold")
+                let source = directory.appending(path: "source.caf")
+                let voice = directory.appending(path: "voice.wav")
+                let background = directory.appending(path: "background.wav")
+                let existingVoice = Data("Existing voice file.".utf8)
+                let existingBackground = Data("Existing background file.".utf8)
+                try existingVoice.write(to: voice)
+                try existingBackground.write(to: background)
 
-            let channel = TestAudio.voice(seconds: 25, sampleRate: 48_000)
-            try TestAudio.write([channel, channel, channel, channel], to: source)
+                // Five seconds is several pieces of audio, so input remains after the first write.
+                let channel = TestAudio.voice(seconds: 5, sampleRate: 48_000)
+                try TestAudio.write([channel, channel, channel, channel], to: source)
 
-            let (process, output, errors, exit) = try Self.startSilence(arguments: [
-                "isolate", source.path, voice.path, "--background", background.path, "--channel-policy", "perChannel",
-            ])
-            defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+                let (process, output, errors, exit) = try startSilence(
+                    arguments: [
+                        "isolate", source.path, voice.path, "--background", background.path,
+                        "--channel-policy", "perChannel",
+                    ],
+                    extraEnvironment: [holdVariable: holdFile.path]
+                )
+                defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 
-            // Wait until at least one staged file has audio blocks written to it.
-            try await waitUntil("temporary files receive audio data", limit: .seconds(20)) {
-                let temps = Self.temporaryFiles(in: directory)
-                let hasData = temps.contains { url in
-                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-                    return size > 4_096
+                // In a full test run, this task can wait tens of seconds for a thread.
+                // The command stays at the point for as long as the suite's time limit.
+                try await waitUntil("the command reaches \(holdVariable)", limit: .seconds(90)) {
+                    FileManager.default.fileExists(atPath: holdFile.path) || !process.isRunning
                 }
-                return hasData || !process.isRunning
-            }
-            try #require(process.isRunning)
-            kill(process.processIdentifier, signal)
-            await Self.waitForExit(of: process, exit)
+                try #require(process.isRunning)
+                try await atHold(temporaryFiles(in: directory))
+                try #require(process.isRunning)
+                kill(process.processIdentifier, signal)
+                await waitForExit(of: process, exit)
 
-            #expect(process.terminationReason == .exit)
-            #expect(process.terminationStatus == 130)
-            let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            #expect(stderr == "Cancelled.\n")
-            #expect(stdout.isEmpty)
-            #expect(try Self.names(in: directory) == ["background.wav", "source.caf", "voice.wav"])
-            #expect(try Data(contentsOf: voice) == existingVoice)
-            #expect(try Data(contentsOf: background) == existingBackground)
-        }
+                #expect(process.terminationReason == .exit)
+                #expect(process.terminationStatus == 130)
+                let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                #expect(stderr == "Cancelled.\n")
+                #expect(stdout.isEmpty)
+                #expect(try names(in: directory) == ["background.wav", "source.caf", "voice.wav"])
+                #expect(try Data(contentsOf: voice) == existingVoice)
+                #expect(try Data(contentsOf: background) == existingBackground)
+            }
+
+            private static func size(of url: URL) -> Int {
+                (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+            }
+        #endif
     }
 #endif
