@@ -912,12 +912,32 @@ import Testing
 
     @Test func audioSamplesInitializersRejectInvalidShapes() throws {
         #expect {
+            _ = try AudioSamples(channels: [])
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
             _ = try AudioSamples(channels: [[0, 1], [0]])
         } throws: { error in
             (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         #expect {
+            _ = try AudioSamples(channelCount: 0)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
             _ = try AudioSamples(channelCount: -1)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
+            _ = try AudioSamples(channelCount: 65_536)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
+            _ = try AudioSamples(channelCount: 0, frameCount: 10)
         } throws: { error in
             (error as? SoundIsolationError)?.kind == .invalidAudio
         }
@@ -931,9 +951,64 @@ import Testing
         } throws: { error in
             (error as? SoundIsolationError)?.kind == .invalidAudio
         }
+        #expect {
+            _ = try AudioSamples(channelCount: 1, frameCount: Int.max)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
+            _ = try AudioSamples(channelCount: 65_535, frameCount: 100_000)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
         let valid = try AudioSamples(channelCount: 2, frameCount: 3)
         #expect(valid.channelCount == 2)
         #expect(valid.frameCount == 3)
+
+        // Downmixing extreme finite Float values accumulates in Double without overflowing to infinity.
+        let extreme = try AudioSamples(channels: [
+            [Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude],
+            [Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude],
+        ])
+        let downmixed = extreme.downmixed()
+        #expect(downmixed.allSamplesFinite)
+        #expect(downmixed.channels == [[Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude]])
+    }
+
+    @Test(arguments: [false, true], [Float.nan, .infinity, -.infinity] as [Float])
+    func nonfiniteExecutorOutputIsInvalidResult(atTheEnd: Bool, badValue: Float) async throws {
+        struct NonfiniteExecutor: SoundIsolationExecutor {
+            let sampleRate: Double
+            let atTheEnd: Bool
+            let badValue: Float
+            let channelCount = 1
+            let latency = 0
+
+            func process(_ input: AudioSamples) throws -> AudioSamples {
+                guard !atTheEnd else { return input }
+                var values = input.channels[0]
+                if !values.isEmpty { values[0] = badValue }
+                return try AudioSamples(channels: [values])
+            }
+
+            func finish() throws -> AudioSamples {
+                atTheEnd ? try AudioSamples(channels: [[badValue]]) : try AudioSamples(channelCount: 1)
+            }
+        }
+        struct NonfiniteModel: SoundIsolationModel {
+            let atTheEnd: Bool
+            let badValue: Float
+            var availability: Availability<Never> { .available }
+            func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
+                NonfiniteExecutor(sampleRate: request.sampleRate, atTheEnd: atTheEnd, badValue: badValue)
+            }
+        }
+        let isolator = SoundIsolator(model: NonfiniteModel(atTheEnd: atTheEnd, badValue: badValue))
+        await #expect {
+            _ = try await isolator.isolate(try TestAudio.buffer([Array(input.prefix(128))]))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidResult
+        }
     }
 
     @Test func assetRequestRunsOnlyWhenAsked() async throws {

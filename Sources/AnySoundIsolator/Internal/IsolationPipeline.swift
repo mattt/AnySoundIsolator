@@ -67,6 +67,9 @@ actor IsolationPipeline {
                 }
                 if let resampler = lanes[index].intoExecutor {
                     samples = try resampler.convert(samples)
+                    guard samples.allSamplesFinite else {
+                        throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+                    }
                 }
                 try await run(samples, lane: index)
             }
@@ -83,7 +86,11 @@ actor IsolationPipeline {
         defer { release() }
         for index in lanes.indices {
             if let resampler = lanes[index].intoExecutor {
-                try await run(try resampler.finish(), lane: index)
+                let flushed = try resampler.finish()
+                guard flushed.allSamplesFinite else {
+                    throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+                }
+                try await run(flushed, lane: index)
             }
             let executor = lanes[index].executor
             let tail: AudioSamples
@@ -94,7 +101,11 @@ actor IsolationPipeline {
             }
             try accept(tail, lane: index)
             if let resampler = lanes[index].fromExecutor {
-                lanes[index].ready.append(try resampler.finish())
+                let flushedOutput = try resampler.finish()
+                guard flushedOutput.allSamplesFinite else {
+                    throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+                }
+                lanes[index].ready.append(flushedOutput)
             }
             // The contract fixes the length; an engine's own rounding does not change it.
             lanes[index].ready.resize(to: received - delivered)
@@ -263,6 +274,9 @@ actor IsolationPipeline {
                 "The executor returned channels with \(output.channels.map(\.count)) samples, which are not equal."
             )
         }
+        guard output.allSamplesFinite else {
+            throw SoundIsolationError.invalidResult("The executor returned NaN or infinite samples.")
+        }
         var output = output
         let dropped = min(lanes[index].latencyRemaining, output.frameCount)
         if dropped > 0 {
@@ -271,6 +285,9 @@ actor IsolationPipeline {
         }
         if let resampler = lanes[index].fromExecutor {
             output = try resampler.convert(output)
+            guard output.allSamplesFinite else {
+                throw SoundIsolationError.invalidResult("Resampling produced NaN or infinite samples.")
+            }
         }
         lanes[index].ready.append(output)
     }
