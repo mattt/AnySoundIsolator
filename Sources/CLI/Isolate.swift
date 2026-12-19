@@ -43,6 +43,7 @@ struct Isolate: CancellableCommand {
             options: IsolationOptions(channelPolicy: channelPolicy),
             progress: progress
         )
+        try Task.checkCancellation()
         let elapsed = clock.now - started
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         let message = String(format: "Isolated %lld frames in %.2f s.\n", progress.completedUnitCount, seconds)

@@ -15,8 +15,10 @@ struct Prepare: CancellableCommand {
     @OptionGroup(title: "Model Options") var model: ModelOptions
 
     @concurrent func execute() async throws {
+        try Task.checkCancellation()
         let isolator = model.isolator()
         guard let request = try await isolator.assetInstallationRequest() else {
+            try Task.checkCancellation()
             print(isolator.isAvailable ? "available" : "unavailable")
             return
         }
@@ -37,6 +39,7 @@ struct Prepare: CancellableCommand {
             try await request.downloadAndInstall()
             group.cancelAll()
         }
+        try Task.checkCancellation()
         print(isolator.isAvailable ? "available" : "unavailable")
     }
 }
