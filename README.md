@@ -280,11 +280,30 @@ It throws if the hardware cannot run the model or a file you supply is missing.
 Call `downloadAndInstall()` to fetch the pinned revision,
 verify its size and SHA-256 digest, and record verification.
 It verifies a valid existing cached file without downloading it again.
-If a cached file has a confirmed size or digest mismatch,
-installation removes it, downloads the file again, and verifies it.
+
+If the cached file has a confirmed size or digest mismatch,
+installation removes it, and the checkpoint's blob if that also fails the check,
+and then downloads and verifies the file in the same call.
+A valid blob stays, and installation uses it without a download.
 If another process has replaced the file in the meantime, installation verifies and uses that file.
-If the file changes while it is verified, or another process is writing it,
-installation throws and removes nothing.
+
+Some failures need a second call:
+
+- The cache holds a corrupt blob and no entry for the file.
+  The cache reuses the blob without a download.
+  Installation rejects it, removes it, and throws; the next call downloads the file.
+- A downloaded file fails verification. Installation removes it and throws.
+- The cached file fails verification while another process holds the cache's lock for it.
+  Installation throws at once and removes nothing. Call it again when that process has finished.
+- The file changes while it is verified. Installation throws and removes nothing.
+
+If the file is absent and another process is downloading it,
+installation waits for that process, without a time limit, until it finishes or you cancel the task.
+
+The download goes into the shared cache before it is verified.
+Until verification ends, other tools that use the cache can see a file that this package has not checked,
+and a cancelled download leaves its partial file there for the next download to resume.
+The package itself loads only a file that it has verified.
 
 Other tools can share the Hugging Face cache.
 Set `HF_HUB_CACHE` to choose the cache directory.

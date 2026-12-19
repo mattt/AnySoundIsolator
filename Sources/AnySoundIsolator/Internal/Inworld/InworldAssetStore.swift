@@ -55,7 +55,9 @@
     /// Callers that install the same checkpoint at the same time share one download.
     ///
     /// The store differs from those two in three ways.
-    /// An installation repairs a cached file with a confirmed mismatch in one run.
+    /// An installation that finds a snapshot entry with a confirmed mismatch removes it and downloads in one run.
+    /// A file that is rejected after the download step needs a second run:
+    /// a download that fails verification, or a corrupt blob without an entry, which the cache links again.
     /// The store removes a rejected file only while it holds the cache's lock for the blob,
     /// and only when the entry is still the file that failed.
     /// A lookup error other than an absent file propagates before any request.
@@ -226,13 +228,21 @@
         ///
         /// A checkpoint that is already installed returns without network access or digest computation.
         /// A valid file that another tool put in the cache is verified and not downloaded again.
-        /// A cached file with a confirmed size or digest mismatch is discarded,
-        /// and the same installation downloads the file again, so one run repairs the cache.
-        /// A downloaded file that fails verification is discarded, and the installation throws.
+        /// A snapshot entry with a confirmed size or digest mismatch is discarded,
+        /// and the same installation then downloads the file.
+        /// If a writer holds the lock for the blob, the discard removes nothing;
+        /// the entry is still there, so the installation sends no request and throws the mismatch at once.
         ///
-        /// swift-huggingface publishes the file. It holds the cache's lock for the blob
-        /// while it checks the snapshot entry again, downloads, and links the entry,
-        /// and it waits for that lock while another process downloads the same file.
+        /// A file that is rejected after the download step is discarded, and the installation throws.
+        /// That file is a download with wrong contents, or a blob that was in the cache without an entry:
+        /// the cache links or copies such a blob and sends no request for the contents.
+        /// The next installation downloads the file.
+        ///
+        /// swift-huggingface publishes the file. When the server's `HEAD` response has an ETag,
+        /// it holds the cache's lock for the blob while it checks the snapshot entry again,
+        /// downloads, and links the entry. An installation that finds no entry waits for that lock,
+        /// without a limit, while another process downloads the same file; cancellation ends the wait.
+        /// The file is in the shared cache before the store verifies it.
         /// The store never writes a blob or an entry itself; it only removes one that failed verification.
         ///
         /// - Parameters:

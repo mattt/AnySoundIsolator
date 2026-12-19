@@ -9,10 +9,12 @@ struct Prepare: CancellableCommand {
             The system model needs no files. \
             The inworld model needs one file of 256 MB, which goes into the Hugging Face cache. \
             A valid file that is already in the cache is verified and not downloaded again. \
-            A cached file with a confirmed size or digest mismatch is removed and downloaded again, \
-            unless another process has replaced it in the meantime; that file is then verified and used. \
-            The command fails, and removes nothing, if the file changes while it is verified, \
-            or if another process is writing it.
+            A cached file that fails verification is removed and downloaded again. \
+            If the command reports a verification failure, run it again: \
+            it removes the file that it rejects, and the next run downloads it. \
+            If another process is writing a cached file that fails verification, \
+            the command fails at once and removes nothing. \
+            If the file is absent and another process is downloading it, the command waits for that process.
             """
     )
 

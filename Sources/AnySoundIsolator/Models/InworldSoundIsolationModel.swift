@@ -212,13 +212,19 @@
         /// This method downloads nothing.
         /// The request's ``AssetInstallationRequest/downloadAndInstall()`` downloads the file and verifies it.
         /// A valid file that is already in the Hugging Face cache is verified and not downloaded again.
-        /// A cached file with a confirmed size or digest mismatch is removed and downloaded again,
+        /// A cached file with a confirmed size or digest mismatch is removed,
+        /// with the checkpoint's blob if that also fails the check, and downloaded again in the same call,
         /// unless another process has replaced it in the meantime; that file is then verified and used.
-        /// Installation throws, and removes nothing, if the file changes while it is verified,
-        /// or if another process is writing it.
-        /// While another process downloads the same file, installation waits for that download
-        /// and then verifies its file.
         /// Requests that run at the same time share one download.
+        ///
+        /// Some failures need a second call.
+        /// When the cache holds a corrupt blob and no entry for the file, or a download fails verification,
+        /// installation removes the file and throws, and the next call downloads it.
+        /// When the cached file fails verification while another process holds the cache's lock for it,
+        /// or the file changes while it is verified, installation throws at once and removes nothing.
+        ///
+        /// When the file is absent and another process is downloading it,
+        /// installation waits for that process, without a time limit, until it finishes or the task is cancelled.
         ///
         /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unavailableModel``
         ///   when the device cannot run the model,
