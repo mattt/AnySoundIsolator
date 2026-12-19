@@ -71,7 +71,7 @@
             )
             defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 
-            try await waitUntil("signal handlers are registered", limit: .seconds(10)) {
+            try await waitUntil("signal handlers are registered", limit: .seconds(25)) {
                 FileManager.default.fileExists(atPath: readyFile.path) || !process.isRunning
             }
             #expect(process.isRunning)

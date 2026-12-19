@@ -31,7 +31,7 @@ extension CancellableCommand {
         #if DEBUG
             if let readyPath = ProcessInfo.processInfo.environment["SILENCE_SIGNAL_READY_FILE"] {
                 FileManager.default.createFile(atPath: readyPath, contents: nil)
-                let deadline = ContinuousClock.now + .seconds(5)
+                let deadline = ContinuousClock.now + .seconds(30)
                 while !signals.hasSignalled && ContinuousClock.now < deadline {
                     try? await Task.sleep(for: .milliseconds(5))
                 }

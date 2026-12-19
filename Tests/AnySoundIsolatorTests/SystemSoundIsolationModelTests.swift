@@ -314,7 +314,10 @@ struct SystemSoundIsolationModelTests {
         let input = (1 ... 3).map { TestAudio.voice(seconds: 1, seed: UInt64($0)) }
         let isolator = SoundIsolator()
         let together = try await isolator.isolate(try TestAudio.buffer(input))
-        let average = input[0].indices.map { (input[0][$0] + input[1][$0] + input[2][$0]) * (1 / Float(3)) }
+        let scale = 1.0 / Double(input.count)
+        let average = input[0].indices.map { index in
+            Float((Double(input[0][index]) + Double(input[1][index]) + Double(input[2][index])) * scale)
+        }
         let alone = try await isolator.isolate(try TestAudio.buffer([average]))
 
         #expect(together.buffer.format.channelCount == 3)

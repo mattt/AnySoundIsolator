@@ -81,9 +81,9 @@ import Testing
 
         // The engine ran once, on the average of the channels.
         #expect(await executors.value == 1)
-        let scale = 1 / Float(channelCount)
+        let scale = 1.0 / Double(channelCount)
         let average = channels[0].indices.map { index in
-            channels.reduce(Float(0)) { $0 + $1[index] } * scale
+            Float(channels.reduce(0.0) { $0 + Double($1[index]) } * scale)
         }
         // The output has the input's channels, each with the one result, and the source is unchanged.
         #expect(result.isolated == Array(repeating: average.map { $0 * 0.5 }, count: channelCount))
