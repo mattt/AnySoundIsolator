@@ -183,6 +183,6 @@ actor SystemSoundIsolationExecutor: SoundIsolationExecutor {
 
     /// Renders silence until the unit has returned the frames that it delayed.
     func finish() throws -> AudioSamples {
-        try unit.render(AudioSamples(channelCount: channelCount), frameCount: latency)
+        try unit.render(AudioSamples(uncheckedChannelCount: channelCount), frameCount: latency)
     }
 }

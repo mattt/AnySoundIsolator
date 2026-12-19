@@ -153,13 +153,13 @@ struct SystemSoundIsolationModelTests {
         )
         let voice = TestAudio.voice(seconds: 0.1)
         await #expect {
-            _ = try await executor.process(AudioSamples(channels: [voice, voice]))
+            _ = try await executor.process(try AudioSamples(channels: [voice, voice]))
         } throws: { error in
             (error as? SoundIsolationError)?.kind == .invalidAudio
         }
 
-        // `channels` can change after the initializer checked the lengths.
-        var unequal = AudioSamples(channels: [voice])
+        // Internal tests can still construct unequal channels to check the unit's guard.
+        var unequal = try AudioSamples(channels: [voice])
         unequal.channels.append(Array(voice.prefix(10)))
         let stereo = try await model.makeExecutor(
             for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 2)
@@ -170,7 +170,7 @@ struct SystemSoundIsolationModelTests {
             (error as? SoundIsolationError)?.kind == .invalidAudio
         }
         // A refused input does not reach the unit, so the executor still works.
-        let output = try await stereo.process(AudioSamples(channels: [voice, voice]))
+        let output = try await stereo.process(try AudioSamples(channels: [voice, voice]))
         #expect(output.channelCount == 2)
         #expect(output.frameCount == voice.count)
     }
@@ -181,7 +181,7 @@ struct SystemSoundIsolationModelTests {
         let executor = try await SystemSoundIsolationModel(quality: .standard).makeExecutor(
             for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
         )
-        let input = AudioSamples(channels: [TestAudio.voice(seconds: 0.5)])
+        let input = try AudioSamples(channels: [TestAudio.voice(seconds: 0.5)])
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             return try await executor.process(input)
@@ -285,7 +285,7 @@ struct SystemSoundIsolationModelTests {
             soundType: quality.soundType,
             wetDryMixPercent: 100
         )
-        let input = AudioSamples(channels: [TestAudio.voice(seconds: 1)])
+        let input = try AudioSamples(channels: [TestAudio.voice(seconds: 1)])
         return try withStackLowered(by: byteCount) {
             try unit.render(input, frameCount: input.frameCount + unit.latency)
         }

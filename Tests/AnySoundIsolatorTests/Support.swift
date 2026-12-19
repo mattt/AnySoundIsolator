@@ -502,13 +502,13 @@ actor StandInExecutor: SoundIsolationExecutor {
         self.afterProcess = afterProcess
         self.afterFinish = afterFinish
         // The output starts with silence as long as the latency.
-        self.held = AudioSamples(channelCount: channelCount, frameCount: latency)
+        self.held = AudioSamples(uncheckedChannelCount: channelCount, frameCount: latency)
     }
 
     func process(_ input: AudioSamples) throws -> AudioSamples {
         taken += input.frameCount
         try afterProcess?(taken)
-        held.append(AudioSamples(channels: input.channels.map { channel in channel.map { $0 * gain } }))
+        held.append(AudioSamples(equalChannels: input.channels.map { channel in channel.map { $0 * gain } }))
         // Keep the frames that a short output leaves out, so that `finish` can drop them.
         let ready = max(0, held.frameCount + min(0, extraFrames))
         return held.removeFirst(ready / blockSize * blockSize)

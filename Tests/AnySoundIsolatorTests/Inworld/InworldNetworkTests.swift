@@ -183,7 +183,7 @@
                 let model = InworldSoundIsolationModel(assets: .file(checkpoint))
                 let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
                 // Each piece is longer than a window, so each call renders.
-                let piece = AudioSamples(channels: [Array(TestAudio.voice(seconds: 0.26).prefix(7_000))])
+                let piece = try AudioSamples(channels: [Array(TestAudio.voice(seconds: 0.26).prefix(7_000))])
 
                 let inOrder = try await model.makeExecutor(for: request)
                 var expected = try await inOrder.process(piece).channels[0]
@@ -217,7 +217,7 @@
                 try InworldFixture.writeSmallCheckpoint(to: checkpoint)
                 let model = InworldSoundIsolationModel(assets: .file(checkpoint))
                 let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
-                let piece = AudioSamples(channels: [Array(TestAudio.voice(seconds: 0.26).prefix(7_000))])
+                let piece = try AudioSamples(channels: [Array(TestAudio.voice(seconds: 0.26).prefix(7_000))])
 
                 let alone = try await model.makeExecutor(for: request)
                 let expected = try await alone.process(piece).channels[0]

@@ -47,14 +47,8 @@ public struct IsolatedAudio: @unchecked Sendable {
     ///
     /// Both buffers must hold deinterleaved Float32 audio
     /// with the same sample rate, channel count, and length.
-    /// Another format stops the program, because the mix of the two buffers would be wrong.
-    /// The initializer copies the samples, so you can reuse the buffers afterward.
-    ///
-    /// - Parameters:
-    ///   - buffer: The isolated sound, as deinterleaved Float32 audio.
-    ///   - source: The input frames, in the same format and with the same length.
-    ///   - framePosition: The position of the first frame on the input's timeline.
-    public init(buffer: AVAudioPCMBuffer, source: AVAudioPCMBuffer, framePosition: AVAudioFramePosition) {
+    /// The initializer copies the samples, so the caller can reuse the buffers afterward.
+    init(buffer: AVAudioPCMBuffer, source: AVAudioPCMBuffer, framePosition: AVAudioFramePosition) {
         self.init(owning: PCM.copy(of: buffer), source: PCM.copy(of: source), framePosition: framePosition)
     }
 
@@ -119,8 +113,15 @@ public struct IsolatedAudio: @unchecked Sendable {
     ///
     /// - Parameter backgroundLevel: The gain of the background, from 0 through 1.
     /// - Returns: A new buffer in the format of ``buffer``.
-    public func mixed(backgroundLevel: Float) -> AVAudioPCMBuffer {
-        mixed(backgroundLevel: backgroundLevel, isolatedLevel: 1)
+    /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unsupportedConfiguration``
+    ///   when `backgroundLevel` is not finite or lies outside `0 ... 1`.
+    public func mixed(backgroundLevel: Float) throws -> AVAudioPCMBuffer {
+        guard backgroundLevel.isFinite, (0 ... 1).contains(backgroundLevel) else {
+            throw SoundIsolationError.unsupportedConfiguration(
+                "The background level must be finite and between 0 and 1; got \(backgroundLevel)."
+            )
+        }
+        return mixed(backgroundLevel: backgroundLevel, isolatedLevel: 1)
     }
 
     /// Returns `isolatedLevel * buffer + backgroundLevel * (source - buffer)`.

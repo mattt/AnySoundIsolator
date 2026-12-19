@@ -224,7 +224,7 @@ struct SystemUnitDiagnostics {
     /// Renders the input and the unit's delay with a unit.
     private static func render(_ unit: SoundIsolationUnit, whenMade: SoundIsolationUnit.Census) throws -> Render {
         let whenRendered = SoundIsolationUnit.census
-        let samples = AudioSamples(channels: [input])
+        let samples = try AudioSamples(channels: [input])
         let output = try unit.render(samples, frameCount: input.count + unit.latency).channels[0]
         return Render(output: output, whenMade: whenMade, whenRendered: whenRendered)
     }

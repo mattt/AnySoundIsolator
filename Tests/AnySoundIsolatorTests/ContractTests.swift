@@ -95,7 +95,7 @@ import Testing
         let audio = try await SoundIsolator(model: StandInModel(gain: 1)).isolate(try TestAudio.buffer(channels))
         let isolated = TestAudio.channels(audio.buffer)
         let background = TestAudio.channels(audio.background())
-        let restored = TestAudio.channels(audio.mixed(backgroundLevel: 1))
+        let restored = TestAudio.channels(try audio.mixed(backgroundLevel: 1))
 
         #expect(isolated[0] == isolated[1])
         for channel in 0 ..< 2 {
@@ -150,9 +150,9 @@ import Testing
         #expect(TestAudio.maximumDifference(sum, input) < 1e-6)
         #expect(TestAudio.maximumDifference(background, input.map { $0 * 0.75 }) < 1e-6)
 
-        #expect(TestAudio.channels(audio.mixed(backgroundLevel: 0))[0] == isolated)
-        #expect(TestAudio.maximumDifference(TestAudio.channels(audio.mixed(backgroundLevel: 1))[0], input) < 1e-6)
-        let half = TestAudio.channels(audio.mixed(backgroundLevel: 0.5))[0]
+        #expect(TestAudio.channels(try audio.mixed(backgroundLevel: 0))[0] == isolated)
+        #expect(TestAudio.maximumDifference(TestAudio.channels(try audio.mixed(backgroundLevel: 1))[0], input) < 1e-6)
+        let half = TestAudio.channels(try audio.mixed(backgroundLevel: 0.5))[0]
         #expect(TestAudio.maximumDifference(half, input.map { $0 * 0.625 }) < 1e-6)
 
         #expect(audio.framePosition == 0)
@@ -277,7 +277,7 @@ import Testing
                 for _ in 0 ..< 50 {
                     let background = TestAudio.channels(audio.background())[0]
                     #expect(TestAudio.maximumDifference(background, expectedBackground) < 1e-6)
-                    let mixed = TestAudio.channels(audio.mixed(backgroundLevel: 1))[0]
+                    let mixed = TestAudio.channels(try audio.mixed(backgroundLevel: 1))[0]
                     #expect(TestAudio.maximumDifference(mixed, original) < 1e-6)
                 }
             }
@@ -630,6 +630,42 @@ import Testing
         #expect(constructed.underlyingError == nil)
     }
 
+    @Test(arguments: [-0.01, 1.01, 2.0, Float.nan, .infinity, -.infinity] as [Float])
+    func mixedRejectsInvalidBackgroundLevel(level: Float) async throws {
+        let audio = try await SoundIsolator(model: StandInModel()).isolate(try TestAudio.buffer([input]))
+        #expect {
+            _ = try audio.mixed(backgroundLevel: level)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedConfiguration
+        }
+    }
+
+    @Test func audioSamplesInitializersRejectInvalidShapes() throws {
+        #expect {
+            _ = try AudioSamples(channels: [[0, 1], [0]])
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
+            _ = try AudioSamples(channelCount: -1)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
+            _ = try AudioSamples(channelCount: -1, frameCount: 4)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
+            _ = try AudioSamples(channelCount: 2, frameCount: -1)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        let valid = try AudioSamples(channelCount: 2, frameCount: 3)
+        #expect(valid.channelCount == 2)
+        #expect(valid.frameCount == 3)
+    }
+
     @Test func assetRequestRunsOnlyWhenAsked() async throws {
         let count = Counter()
         let request = AssetInstallationRequest(progress: Progress(totalUnitCount: 1)) {
@@ -664,7 +700,9 @@ struct MalformedModel: SoundIsolationModel {
         }
 
         func finish() -> AudioSamples {
-            atTheEnd ? malformed(AudioSamples(channelCount: 2, frameCount: 8)) : AudioSamples(channelCount: 2)
+            atTheEnd
+                ? malformed(AudioSamples(uncheckedChannelCount: 2, frameCount: 8))
+                : AudioSamples(uncheckedChannelCount: 2)
         }
 
         private func malformed(_ samples: AudioSamples) -> AudioSamples {

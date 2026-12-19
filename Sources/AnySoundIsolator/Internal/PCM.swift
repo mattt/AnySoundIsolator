@@ -105,10 +105,10 @@ enum PCM {
     static func samples(from buffer: AVAudioPCMBuffer) -> AudioSamples {
         let frameCount = Int(buffer.frameLength)
         guard let data = buffer.floatChannelData else {
-            return AudioSamples(channelCount: Int(buffer.format.channelCount))
+            return AudioSamples(uncheckedChannelCount: Int(buffer.format.channelCount))
         }
         return AudioSamples(
-            channels: (0 ..< Int(buffer.format.channelCount)).map { channel in
+            equalChannels: (0 ..< Int(buffer.format.channelCount)).map { channel in
                 Array(UnsafeBufferPointer(start: data[channel], count: frameCount))
             }
         )
@@ -157,7 +157,7 @@ struct Intake {
         let format = try configure(for: buffer.format)
         guard let converter else { return PCM.samples(from: buffer) }
         guard buffer.frameLength > 0 else {
-            return AudioSamples(channelCount: Int(format.channelCount))
+            return AudioSamples(uncheckedChannelCount: Int(format.channelCount))
         }
         guard let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength) else {
             throw SoundIsolationError.invalidAudio("An audio buffer could not be allocated.")

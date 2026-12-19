@@ -318,7 +318,7 @@
                     try Task.checkCancellation()
                     ready += assembler.accept(await runtime.render(window))
                 }
-                return AudioSamples(channels: [ready])
+                return AudioSamples(equalChannels: [ready])
             } catch {
                 assembler = before
                 throw error
@@ -336,7 +336,7 @@
             }
             let ready = assembler.finish(voice)
             await runtime.releaseBuffers()
-            return AudioSamples(channels: [ready])
+            return AudioSamples(equalChannels: [ready])
         }
 
         /// A queue that admits one call at a time, in the order in which the calls arrive.

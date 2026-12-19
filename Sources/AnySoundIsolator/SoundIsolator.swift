@@ -263,8 +263,8 @@ public struct SoundIsolator: Sendable {
         pieces += try await pipeline.finish()
 
         var result = IsolatedSamples(
-            isolated: AudioSamples(channelCount: samples.channelCount),
-            source: AudioSamples(channelCount: samples.channelCount),
+            isolated: AudioSamples(uncheckedChannelCount: samples.channelCount),
+            source: AudioSamples(uncheckedChannelCount: samples.channelCount),
             position: 0
         )
         for piece in pieces {

@@ -36,7 +36,7 @@ actor IsolationPipeline {
     private var sampleRate: Double = 0
     private var lanes: [Lane] = []
     /// Input frames that have no output yet.
-    private var pendingSource = AudioSamples(channelCount: 0)
+    private var pendingSource = AudioSamples(uncheckedChannelCount: 0)
     private var received = 0
     private var delivered = 0
     private var isFinished = false
@@ -60,7 +60,7 @@ actor IsolationPipeline {
         pendingSource.append(input)
         received += input.frameCount
         for index in lanes.indices {
-            var samples = AudioSamples(channels: Array(input.channels[lanes[index].channels]))
+            var samples = AudioSamples(equalChannels: Array(input.channels[lanes[index].channels]))
             if lanes[index].downmixes {
                 samples = samples.downmixed()
             }
@@ -149,12 +149,12 @@ actor IsolationPipeline {
                             channelCount: executor.channelCount
                         ) : nil,
                     latencyRemaining: executor.latency,
-                    ready: AudioSamples(channelCount: executor.channelCount)
+                    ready: AudioSamples(uncheckedChannelCount: executor.channelCount)
                 )
             )
         }
         self.sampleRate = sampleRate
-        self.pendingSource = AudioSamples(channelCount: channelCount)
+        self.pendingSource = AudioSamples(uncheckedChannelCount: channelCount)
         self.lanes = lanes
     }
 
@@ -212,7 +212,7 @@ actor IsolationPipeline {
                 ? Array(repeating: ready[0], count: lanes[index].channels.count) : ready
         }
         let piece = IsolatedSamples(
-            isolated: AudioSamples(channels: isolated),
+            isolated: AudioSamples(equalChannels: isolated),
             source: pendingSource.removeFirst(count),
             position: delivered
         )
