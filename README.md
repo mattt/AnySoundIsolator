@@ -289,7 +289,8 @@ Without either variable, a sandboxed app uses
 `Application Support/AnySoundIsolator/HuggingFace/hub` in its container,
 which the package excludes from backups.
 Besides App Sandbox, only downloading requires an entitlement for outgoing network connections.
-Pass `assets: .file(url)` to use your own file without downloading or checking its digest.
+Pass `assets: .file(url)` to use your own file without downloading or checking its digest
+(supplied files must be regular files no larger than 1 GiB).
 
 #### Streaming
 
@@ -388,7 +389,8 @@ struct HalfVolumeModel: SoundIsolationModel {
     var availability: Availability<Never> { .available }
 
     func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
-        HalfVolumeExecutor(sampleRate: request.sampleRate, channelCount: request.channelCount)
+        try request.validate(for: capabilities)
+        return HalfVolumeExecutor(sampleRate: request.sampleRate, channelCount: request.channelCount)
     }
 }
 
@@ -536,8 +538,11 @@ struct MusicModel: SoundIsolationModel {
 
 `AudioSamples.init(channels:)`, `AudioSamples.init(channelCount:)`,
 and `AudioSamples.init(channelCount:frameCount:)` now throw a `SoundIsolationError`
-with kind `.invalidAudio` for zero channels, more than 65,535 channels, unequal channel lengths,
-negative counts, or unrepresentable sample counts instead of trapping.
+with kind `.invalidAudio`.
+Inputs that trapped in version 0.1 (unequal channel lengths and negative counts) now throw instead of trapping.
+Version 0.2 also rejects inputs that version 0.1 previously accepted:
+zero channels, more than 65,535 channels, frame counts above `Int32.max`,
+and total sample counts (`channelCount * frameCount`) above `Int32.max`.
 `AudioSamples.channels` can no longer be mutated from outside the package.
 
 Before:
@@ -607,7 +612,14 @@ withExtendedLifetime(buffer) {
 - Model capability limits are enforced on file headers (including empty files)
   and on buffer formats before staging files, converting PCM, or creating executors.
 - Nonfinite PCM samples (`NaN`, `infinity`, `-infinity`) fail with `.invalidAudio`
-  before reaching any engine, and nonfinite engine outputs fail with `.invalidResult`.
+  before reaching any engine.
+  During `SoundIsolator` isolation calls (buffers, streams, and files),
+  nonfinite engine or resampled outputs and Float32-overflowing background differences
+  (`source - isolated`) fail with `.invalidResult`;
+  direct calls to an executor's `process(_:)` or `finish()` return the engine's own samples.
+- Copies of one `IsolationStream.AsyncIterator` share one cursor and completion state.
+  An overlapping `next()` call on a copy throws `.invalidState` without ending
+  the active call or the stream.
 - Symbolic link destinations whose target has a different path extension (ignoring case)
   fail with `.unsupportedOutput`.
 - Known output encoder restrictions (such as fractional sample rates for `.wav`,

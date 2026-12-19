@@ -30,6 +30,9 @@ import AVFoundation
 /// An error from the source ends the stream with that error.
 /// An error is the end of the stream: the iterator returns `nil` afterward
 /// and does not give the engine the audio that it had not processed.
+/// The one exception is an overlapping call to ``AsyncIterator/next(isolation:)`` on a copy
+/// of the same iterator, which throws ``SoundIsolationError/Kind/invalidState``
+/// without ending the active call or the stream.
 public struct IsolationStream<Source: AsyncSequence>: AsyncSequence
 where Source.Element == AudioInput {
     /// A piece of isolated sound with the input frames that it came from.
@@ -75,6 +78,10 @@ where Source.Element == AudioInput {
     }
 
     /// Reads the source and returns isolated sound as it becomes ready.
+    ///
+    /// Copies of one iterator share the same cursor, pipeline, and completion state.
+    /// Overlapping calls to ``next(isolation:)`` on copies of the same iterator are rejected with
+    /// ``SoundIsolationError/Kind/invalidState`` without interrupting the active call.
     public struct AsyncIterator: AsyncIteratorProtocol {
         /// Shared state for copies of one iterator so completion, release, and active-call guards stay in sync.
         final class State {
