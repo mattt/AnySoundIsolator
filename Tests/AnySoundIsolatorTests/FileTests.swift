@@ -512,6 +512,67 @@ import Testing
         #expect(try await TestAudio.read(bgTarget)[0].count == input[0].count)
     }
 
+    /// Unsupported AAC encoder formats are reported as `unsupportedAudioFormat` before staging files,
+    /// distinct from I/O errors such as an unwritable directory (`backendFailure`).
+    @Test func encoderFormatRefusalIsDistinctFromIOFailure() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // 96 kHz mono is valid WAV/CAF but unsupported by AAC encoding.
+        let highRateSource = directory.appending(path: "source96k.wav")
+        try TestAudio.write(
+            [TestAudio.voice(seconds: 0.25, sampleRate: 96_000)],
+            to: highRateSource,
+            sampleRate: 96_000
+        )
+        let voiceM4A = directory.appending(path: "voice.m4a")
+        let backgroundM4A = directory.appending(path: "background.m4a")
+        let voiceWAV = directory.appending(path: "voice.wav")
+
+        let executors = Counter()
+        let isolator = SoundIsolator(model: StandInModel(executors: executors))
+
+        await #expect {
+            try await isolator.isolate(contentsOf: highRateSource, to: voiceM4A)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        // Background AAC format refusal also happens before staging the WAV destination or running the model.
+        await #expect {
+            try await isolator.isolate(contentsOf: highRateSource, to: voiceWAV, background: backgroundM4A)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+
+        // 3-channel audio is unsupported for AAC with these settings.
+        let threeChannelSource = directory.appending(path: "source3ch.caf")
+        let ch = TestAudio.voice(seconds: 0.25)
+        try TestAudio.write([ch, ch, ch], to: threeChannelSource)
+        await #expect {
+            try await isolator.isolate(contentsOf: threeChannelSource, to: voiceM4A)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect(await executors.value == 0)
+        #expect(try Self.names(in: directory) == ["source3ch.caf", "source96k.wav"])
+
+        // An unwritable directory produces `backendFailure`, not `unsupportedAudioFormat`.
+        let validSource = directory.appending(path: "source48k.wav")
+        try TestAudio.write([ch], to: validSource)
+        let readOnly = directory.appending(path: "readonly", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: readOnly, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnly.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnly.path) }
+
+        for name in ["out.wav", "out.m4a"] {
+            await #expect {
+                try await isolator.isolate(contentsOf: validSource, to: readOnly.appending(path: name))
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .backendFailure
+            }
+        }
+    }
+
     /// Two new names that the volume treats as one name are one destination,
     /// because the second move would replace the first.
     @Test func namesThatTheVolumeTreatsAsOneAreOneFile() async throws {

@@ -6,11 +6,7 @@ enum PCM {
     /// and channel layout of another format.
     static func floatFormat(matching format: AVAudioFormat) throws -> AVAudioFormat {
         let channelCount = format.channelCount
-        guard format.sampleRate.isFinite, format.sampleRate > 0, channelCount > 0 else {
-            throw SoundIsolationError.invalidAudio(
-                "The audio must have a channel and a positive sample rate."
-            )
-        }
+        try validateFormat(sampleRate: format.sampleRate, channelCount: Int(channelCount))
         if channelCount <= 2,
             let float = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
@@ -202,7 +198,7 @@ struct Intake {
         let float = try PCM.floatFormat(matching: source)
         if source.commonFormat != .pcmFormatFloat32 || source.isInterleaved {
             guard let converter = AVAudioConverter(from: source, to: float) else {
-                throw SoundIsolationError.invalidAudio(
+                throw SoundIsolationError.unsupportedAudioFormat(
                     "The input's sample format cannot be converted to Float32."
                 )
             }

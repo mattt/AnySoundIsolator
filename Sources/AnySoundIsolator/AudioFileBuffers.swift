@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 
 /// The audio of a file as a sequence of inputs for a stream.
 ///
@@ -255,6 +256,81 @@ enum AudioFile {
         return Identity(device: status.st_dev, inode: status.st_ino)
     }
 
+    /// Checks whether the destination's encoder supports `format`, before staging any file.
+    static func validateOutputFormat(_ format: AVAudioFormat, for destination: URL) throws {
+        try PCM.validateFormat(sampleRate: format.sampleRate, channelCount: Int(format.channelCount))
+        switch destination.pathExtension.lowercased() {
+        case "wav", "caf":
+            return
+        case "m4a":
+            guard supportsAACEncode(format: format) else {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "M4A (AAC) output does not support \(format.channelCount) channels at \(format.sampleRate) Hz."
+                )
+            }
+        default:
+            throw SoundIsolationError.unsupportedOutput(
+                "\(destination.lastPathComponent) must have the extension wav, caf, or m4a."
+            )
+        }
+    }
+
+    /// Checks whether CoreAudio's AAC encoder accepts `format` without changing its sample rate or channel count.
+    private static func supportsAACEncode(format: AVAudioFormat) -> Bool {
+        if let ranges = availableAACEncodeSampleRates() {
+            let matchesRate = ranges.contains { range in
+                format.sampleRate >= range.mMinimum && format.sampleRate <= range.mMaximum
+            }
+            guard matchesRate else { return false }
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: format.sampleRate,
+            AVNumberOfChannelsKey: Int(format.channelCount),
+        ]
+        guard let outputFormat = AVAudioFormat(settings: settings) else { return false }
+        return AVAudioConverter(from: format, to: outputFormat) != nil
+    }
+
+    /// The sample-rate ranges that CoreAudio's AAC encoder supports, or `nil` if the query fails.
+    private static func availableAACEncodeSampleRates() -> [AudioValueRange]? {
+        var formatID = kAudioFormatMPEG4AAC
+        let specifierSize = UInt32(MemoryLayout<AudioFormatID>.size)
+        var propertySize: UInt32 = 0
+        guard
+            AudioFormatGetPropertyInfo(
+                kAudioFormatProperty_AvailableEncodeSampleRates,
+                specifierSize,
+                &formatID,
+                &propertySize
+            ) == noErr,
+            propertySize > 0
+        else { return nil }
+        let count = Int(propertySize) / MemoryLayout<AudioValueRange>.stride
+        guard count > 0 else { return nil }
+        var ranges = [AudioValueRange](repeating: AudioValueRange(), count: count)
+        let status = AudioFormatGetProperty(
+            kAudioFormatProperty_AvailableEncodeSampleRates,
+            specifierSize,
+            &formatID,
+            &propertySize,
+            &ranges
+        )
+        return status == noErr ? ranges : nil
+    }
+
+    /// Whether an error from `AVAudioFile` or AudioToolbox represents an unsupported audio format
+    /// rather than an I/O or permission failure.
+    static func isFormatError(_ error: any Error) -> Bool {
+        let code = OSStatus((error as NSError).code)
+        return code == kAudioFormatUnsupportedDataFormatError
+            || code == kAudioFileUnsupportedDataFormatError
+            || code == kAudioConverterErr_FormatNotSupported
+            || code == kAudioUnitErr_FormatNotSupported
+            || code == kExtAudioFileError_InvalidDataFormat
+            || code == kExtAudioFileError_MaxPacketSizeUnknown
+    }
+
     /// Creates a file whose type comes from the path extension of its location.
     ///
     /// WAV and CAF files hold Float32 samples, so they hold the isolator's output exactly.
@@ -286,6 +362,11 @@ enum AudioFile {
                 interleaved: false
             )
         } catch {
+            if isFormatError(error) {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "\(url.lastPathComponent) does not support \(format.channelCount) channels at \(format.sampleRate) Hz."
+                )
+            }
             throw SoundIsolationError.backendFailure(underlying: error)
         }
     }
@@ -324,6 +405,11 @@ struct StagedAudioFile {
         do {
             try file.write(from: buffer)
         } catch {
+            if AudioFile.isFormatError(error) {
+                throw SoundIsolationError.unsupportedAudioFormat(
+                    "\(destination.lastPathComponent) does not support the audio format."
+                )
+            }
             throw SoundIsolationError.backendFailure(underlying: error)
         }
     }

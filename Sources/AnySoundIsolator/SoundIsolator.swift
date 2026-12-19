@@ -165,6 +165,11 @@ public struct SoundIsolator: Sendable {
         let input = try AudioFile.open(source)
         let frameCount = input.length
         let format = input.processingFormat
+        // Check encoder support for every output once the source header is known, before staging any file.
+        try AudioFile.validateOutputFormat(format, for: isolatedLocation)
+        if let backgroundLocation {
+            try AudioFile.validateOutputFormat(format, for: backgroundLocation)
+        }
         progress?.totalUnitCount = frameCount
         progress?.completedUnitCount = 0
 
