@@ -657,7 +657,9 @@
                 let truncated = directory.appending(path: "truncated.safetensors")
                 let fullBytes = try Data(contentsOf: binCheckpoint)
                 // Keep the valid JSON header and cut the tensor payload in half.
-                let headerLength = fullBytes.prefix(8).withUnsafeBytes { Int($0.load(as: UInt64.self)) }
+                let headerLength = fullBytes.prefix(8).withUnsafeBytes {
+                    Int(UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)))
+                }
                 let halfPayload = 8 + headerLength + (fullBytes.count - 8 - headerLength) / 2
                 try fullBytes.prefix(halfPayload).write(to: truncated)
                 let truncatedModel = InworldSoundIsolationModel(assets: .file(truncated))
