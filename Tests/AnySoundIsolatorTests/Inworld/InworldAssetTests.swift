@@ -2,6 +2,7 @@
     import Darwin
     import Foundation
     import HuggingFace
+    import Synchronization
     import Testing
 
     @testable import AnySoundIsolator
@@ -317,6 +318,131 @@
                 #expect(afterIdentity.number == beforeIdentity.number)
                 #expect(afterIdentity.size == beforeIdentity.size)
                 #expect(!FileManager.default.fileExists(atPath: snapshot.path))
+            }
+        }
+
+        /// Asset verification bounds reads to the pinned length, catches growing files with the EOF probe,
+        /// and rejects a writerless FIFO without blocking (isolated in a child process with a timeout).
+        @Test func verificationBoundsGrowingFileReadAndRejectsFIFOInChildProcess() async throws {
+            try await withTemporaryDirectory { root in
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+                let snapshot = store.fileURL(for: checkpoint)
+                try FileManager.default.createDirectory(
+                    at: snapshot.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try data.write(to: snapshot)
+
+                // 1. Appending after the first descriptor check triggers the bounded-read EOF probe.
+                await #expect {
+                    try await store.verifyAndRecord(
+                        checkpoint,
+                        afterFirstCheck: {
+                            if let handle = try? FileHandle(forUpdating: snapshot) {
+                                _ = try? handle.seekToEnd()
+                                try? handle.write(contentsOf: Data(repeating: 4, count: 32))
+                                try? handle.close()
+                            }
+                        }
+                    )
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .assetVerificationFailed else {
+                        return false
+                    }
+                    return error.message.contains("grew while it was read")
+                }
+
+                // 2. Run the writerless FIFO check in an isolated child process with a hard timeout so a missing
+                // `O_NONBLOCK` kills only the child instead of stalling the test suite.
+                #if os(macOS)
+                    let executable = ProcessInfo.processInfo.arguments[0]
+                    if executable.hasSuffix("swiftpm-testing-helper"),
+                        let bundleIndex = ProcessInfo.processInfo.arguments.firstIndex(of: "--test-bundle-path"),
+                        bundleIndex + 1 < ProcessInfo.processInfo.arguments.count
+                    {
+                        let bundlePath = ProcessInfo.processInfo.arguments[bundleIndex + 1]
+                        let fifo = root.appending(path: "pipe.fifo")
+                        let ranMarker = root.appending(path: "child-ran")
+                        #expect(mkfifo(fifo.path, 0o600) == 0)
+
+                        let process = Process()
+                        process.executableURL = URL(fileURLWithPath: executable)
+                        process.arguments = [
+                            "--test-bundle-path", bundlePath,
+                            "--filter", "InworldAssetTests/fifoChildVerificationHelper",
+                            "--testing-library", "swift-testing",
+                        ]
+                        var environment = ProcessInfo.processInfo.environment
+                        environment["ANYSOUNDISOLATOR_VERIFY_FIFO_PATH"] = fifo.path
+                        environment["ANYSOUNDISOLATOR_FIFO_CHILD_RAN"] = ranMarker.path
+                        environment["ENABLE_MLX_TESTS"] = "1"
+                        process.environment = environment
+                        let pipe = Pipe()
+                        process.standardOutput = pipe
+                        process.standardError = pipe
+                        let (exit, finish) = AsyncStream<Void>.makeStream()
+                        process.terminationHandler = { _ in finish.finish() }
+                        try process.run()
+                        defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+
+                        let timedOut = Mutex(false)
+                        let watchdog = Task {
+                            try? await Task.sleep(for: .seconds(5))
+                            if process.isRunning {
+                                timedOut.withLock { $0 = true }
+                                kill(process.processIdentifier, SIGKILL)
+                            }
+                        }
+                        for await _ in exit {}
+                        watchdog.cancel()
+
+                        #expect(!timedOut.withLock { $0 })
+                        #expect(process.terminationReason == .exit)
+                        #expect(process.terminationStatus == 0)
+                        #expect(FileManager.default.fileExists(atPath: ranMarker.path))
+                    }
+                #endif
+            }
+        }
+
+        /// Child-process target invoked by `verificationBoundsGrowingFileReadAndRejectsFIFOInChildProcess`.
+        @Test func fifoChildVerificationHelper() async throws {
+            guard let fifoPath = ProcessInfo.processInfo.environment["ANYSOUNDISOLATOR_VERIFY_FIFO_PATH"] else {
+                return
+            }
+            try await withTemporaryDirectory { root in
+                let fifo = URL(fileURLWithPath: fifoPath)
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [:])
+                let store = server.makeStore(root: root)
+                let snapshot = store.fileURL(for: checkpoint)
+                try FileManager.default.createDirectory(
+                    at: snapshot.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try FileManager.default.createSymbolicLink(at: snapshot, withDestinationURL: fifo)
+
+                // Both `InworldAssetStore.verifyAndRecord` and `InworldRuntime.readVerifiedData` must fail promptly.
+                await #expect {
+                    try await store.verifyAndRecord(checkpoint)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+
+                let regular = root.appending(path: "regular.safetensors")
+                try Data(repeating: 5, count: 64).write(to: regular)
+                let regularIdentity = try #require(InworldAssetStore.fileIdentity(regular))
+                #expect {
+                    _ = try InworldRuntime.readVerifiedData(from: fifo, matching: regularIdentity)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+
+                if let markerPath = ProcessInfo.processInfo.environment["ANYSOUNDISOLATOR_FIFO_CHILD_RAN"] {
+                    FileManager.default.createFile(atPath: markerPath, contents: nil)
+                }
             }
         }
 

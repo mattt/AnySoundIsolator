@@ -294,6 +294,7 @@
             matching expectedIdentity: InworldAssetStore.FileIdentity,
             maximumByteCount: Int64 = maximumCheckpointByteCount,
             afterOpen: (@Sendable () -> Void)? = nil,
+            afterFirstCheck: (@Sendable () -> Void)? = nil,
             afterRead: (@Sendable () -> Void)? = nil
         ) throws -> Data {
             try Task.checkCancellation()
@@ -302,61 +303,34 @@
                     "\(url.lastPathComponent) is \(expectedIdentity.size) bytes; checkpoints must be between 1 and \(maximumByteCount) bytes."
                 )
             }
-            let fd = open(url.path, O_RDONLY | O_NONBLOCK)
-            guard fd >= 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            defer { close(fd) }
-            afterOpen?()
-            guard let before = InworldAssetStore.fileIdentity(descriptor: fd),
-                before == expectedIdentity
-            else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The checkpoint file \(url.lastPathComponent) changed before it was read."
-                )
-            }
-            let expectedSize = Int(expectedIdentity.size)
-            var data = Data(capacity: expectedSize)
-            let chunkSize = min(4 << 20, expectedSize)
-            var buffer = [UInt8](repeating: 0, count: chunkSize)
-            while data.count < expectedSize {
-                try Task.checkCancellation()
-                let toRead = min(buffer.count, expectedSize - data.count)
-                let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
-                    read(fd, rawBuffer.baseAddress, toRead)
+            return try InworldAssetStore.withOpenRegularFile(at: url, afterOpen: afterOpen) { fd, before in
+                guard before == expectedIdentity else {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The checkpoint file \(url.lastPathComponent) changed before it was read."
+                    )
                 }
-                if bytesRead < 0 {
-                    if errno == EINTR { continue }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                if bytesRead == 0 { break }
-                data.append(contentsOf: buffer[..<bytesRead])
-            }
-            if data.count == expectedSize {
-                var extraByte: UInt8 = 0
-                while true {
-                    let probe = read(fd, &extraByte, 1)
-                    if probe < 0 && errno == EINTR { continue }
-                    if probe < 0 {
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                afterFirstCheck?()
+                var data = Data(capacity: Int(expectedIdentity.size))
+                let totalRead = try InworldAssetStore.readBounded(
+                    descriptor: fd,
+                    expectedSize: expectedIdentity.size,
+                    chunkSize: 4 << 20,
+                    url: url
+                ) { chunk in
+                    if let base = chunk.baseAddress {
+                        data.append(base.assumingMemoryBound(to: UInt8.self), count: chunk.count)
                     }
-                    if probe > 0 {
-                        throw SoundIsolationError.assetVerificationFailed(
-                            "The checkpoint file \(url.lastPathComponent) grew while it was read."
-                        )
-                    }
-                    break
                 }
+                afterRead?()
+                guard InworldAssetStore.fileIdentity(descriptor: fd) == expectedIdentity,
+                    totalRead == expectedIdentity.size
+                else {
+                    throw SoundIsolationError.assetVerificationFailed(
+                        "The checkpoint file \(url.lastPathComponent) changed while it was read."
+                    )
+                }
+                return data
             }
-            afterRead?()
-            guard InworldAssetStore.fileIdentity(descriptor: fd) == expectedIdentity,
-                Int64(data.count) == expectedIdentity.size
-            else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The checkpoint file \(url.lastPathComponent) changed while it was read."
-                )
-            }
-            return data
         }
 
         // The last owner can be on any thread.

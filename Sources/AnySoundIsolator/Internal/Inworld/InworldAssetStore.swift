@@ -346,13 +346,14 @@
         ///   or `CancellationError`.
         func verifyAndRecord(
             _ checkpoint: InworldCheckpoint,
+            afterFirstCheck: (@Sendable () -> Void)? = nil,
             beforeDiscard: (@Sendable () -> Void)? = nil
         ) async throws {
             try await files.run { [self] in
                 // Verify the pinned location, not the returned one,
                 // so that a response for another commit cannot satisfy the checkpoint.
                 let file = fileURL(for: checkpoint)
-                switch try verifyCachedFile(checkpoint) {
+                switch try verifyCachedFile(checkpoint, afterFirstCheck: afterFirstCheck) {
                 case .valid(let identity):
                     try recordMarker(for: checkpoint, identity: identity)
                 case .mismatch(let reason, let identity):
@@ -387,50 +388,59 @@
             }
         }
 
-        /// Checks a regular file's size and SHA-256 digest against `checkpoint`.
+        /// Checks a regular file's size and SHA-256 digest against `checkpoint` using the shared
+        /// non-blocking regular-file open and bounded read with EOF probe.
         ///
         /// Propagates `CancellationError` and file-reading errors, and throws `.assetVerificationFailed`
-        /// when the file is absent, not regular, or changes during hashing, returning `.mismatch` only
+        /// when the file is absent, not regular, grows, or changes during hashing, returning `.mismatch` only
         /// for a confirmed size or digest mismatch.
         private static func checkFile(
             at file: URL,
             against checkpoint: InworldCheckpoint,
+            afterFirstCheck: (@Sendable () -> Void)? = nil,
             onBlock: (@Sendable () -> Void)? = nil
         ) throws -> VerificationOutcome {
-            try Task.checkCancellation()
-            guard Self.fileIdentity(file) != nil else {
+            do {
+                return try withOpenRegularFile(at: file) { fd, identity in
+                    guard identity.size == checkpoint.size else {
+                        return .mismatch(
+                            reason: "expected \(checkpoint.size) bytes, received \(identity.size) bytes.",
+                            identity: identity
+                        )
+                    }
+                    afterFirstCheck?()
+                    var hasher = SHA256()
+                    let totalRead = try readBounded(
+                        descriptor: fd,
+                        expectedSize: checkpoint.size,
+                        chunkSize: 1 << 20,
+                        url: file
+                    ) { chunk in
+                        hasher.update(bufferPointer: chunk)
+                        onBlock?()
+                    }
+                    guard totalRead == checkpoint.size,
+                        Self.fileIdentity(descriptor: fd) == identity,
+                        Self.fileIdentity(file) == identity
+                    else {
+                        throw SoundIsolationError.assetVerificationFailed(
+                            "The model file \(checkpoint.path) changed while it was verified."
+                        )
+                    }
+                    let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                    guard digest == checkpoint.sha256 else {
+                        return .mismatch(
+                            reason: "expected SHA-256 \(checkpoint.sha256), received \(digest).",
+                            identity: identity
+                        )
+                    }
+                    return .valid(identity)
+                }
+            } catch let error as POSIXError where error.code == .ENOENT {
                 throw SoundIsolationError.assetVerificationFailed(
                     "The model file \(checkpoint.path) is not in the cache at the pinned revision."
                 )
             }
-            let reader = try FileHandle(forReadingFrom: file)
-            defer { try? reader.close() }
-            guard let identity = Self.fileIdentity(descriptor: reader.fileDescriptor) else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The model file \(checkpoint.path) could not be opened as a regular file."
-                )
-            }
-            guard identity.size == checkpoint.size else {
-                return .mismatch(
-                    reason: "expected \(checkpoint.size) bytes, received \(identity.size) bytes.",
-                    identity: identity
-                )
-            }
-            let digest = try Self.sha256(of: reader, onBlock: onBlock)
-            guard Self.fileIdentity(descriptor: reader.fileDescriptor) == identity,
-                Self.fileIdentity(file) == identity
-            else {
-                throw SoundIsolationError.assetVerificationFailed(
-                    "The model file \(checkpoint.path) changed while it was verified."
-                )
-            }
-            guard digest == checkpoint.sha256 else {
-                return .mismatch(
-                    reason: "expected SHA-256 \(checkpoint.sha256), received \(digest).",
-                    identity: identity
-                )
-            }
-            return .valid(identity)
         }
 
         /// Checks the size and the SHA-256 digest of the file in the cache.
@@ -438,8 +448,11 @@
         /// The identity comes from the open file that is hashed, before and after the digest,
         /// and the location must still name that file afterward.
         /// A file that changes during the check throws without classifying as a confirmed mismatch.
-        private func verifyCachedFile(_ checkpoint: InworldCheckpoint) throws -> VerificationOutcome {
-            try Self.checkFile(at: fileURL(for: checkpoint), against: checkpoint)
+        private func verifyCachedFile(
+            _ checkpoint: InworldCheckpoint,
+            afterFirstCheck: (@Sendable () -> Void)? = nil
+        ) throws -> VerificationOutcome {
+            try Self.checkFile(at: fileURL(for: checkpoint), against: checkpoint, afterFirstCheck: afterFirstCheck)
         }
 
         /// The cache-relative (unresolved) blob path for a checkpoint's expected SHA-256 digest.
@@ -544,26 +557,75 @@
             return FileIdentity(info)
         }
 
-        /// The lowercase hexadecimal SHA-256 digest of a file's contents.
-        static func sha256(of url: URL) throws -> String {
-            let reader = try FileHandle(forReadingFrom: url)
-            defer { try? reader.close() }
-            return try sha256(of: reader)
+        /// Opens `url` with `O_RDONLY | O_NONBLOCK`, verifies via `fstat` that the open descriptor refers to
+        /// a regular file, and invokes `body` while the descriptor remains open.
+        static func withOpenRegularFile<T>(
+            at url: URL,
+            afterOpen: (@Sendable () -> Void)? = nil,
+            _ body: (Int32, FileIdentity) throws -> T
+        ) throws -> T {
+            try Task.checkCancellation()
+            let fd = open(url.path, O_RDONLY | O_NONBLOCK)
+            guard fd >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            defer { close(fd) }
+            afterOpen?()
+            guard let identity = fileIdentity(descriptor: fd) else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The file \(url.lastPathComponent) is not a regular file."
+                )
+            }
+            return try body(fd, identity)
         }
 
-        /// The lowercase hexadecimal SHA-256 digest of an open file, from its current position to its end.
-        static func sha256(of reader: FileHandle, onBlock: (@Sendable () -> Void)? = nil) throws -> String {
-            var hasher = SHA256()
-            // Each read returns an autoreleased buffer.
-            // A pool for each block keeps the memory of the whole file from staying resident.
-            while try autoreleasepool(invoking: {
+        /// Reads at most `expectedSize` bytes from `descriptor`, checking cancellation before each chunk,
+        /// and probes one extra byte afterward so a growing file fails instead of reading past `expectedSize`.
+        static func readBounded(
+            descriptor fd: Int32,
+            expectedSize: Int64,
+            chunkSize: Int,
+            url: URL,
+            onChunk: (UnsafeRawBufferPointer) throws -> Void
+        ) throws -> Int64 {
+            var remaining = expectedSize
+            var totalRead: Int64 = 0
+            let bufferCapacity = Int(min(Int64(max(chunkSize, 1)), max(expectedSize, 1)))
+            var buffer = [UInt8](repeating: 0, count: bufferCapacity)
+            while remaining > 0 {
                 try Task.checkCancellation()
-                guard let block = try reader.read(upToCount: 1 << 20), !block.isEmpty else { return false }
-                hasher.update(data: block)
-                onBlock?()
-                return true
-            }) {}
-            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                let toRead = Int(min(Int64(buffer.count), remaining))
+                let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer in
+                    read(fd, rawBuffer.baseAddress, toRead)
+                }
+                if bytesRead < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if bytesRead == 0 { break }
+                try buffer.withUnsafeBytes { rawBuffer in
+                    try onChunk(UnsafeRawBufferPointer(rebasing: rawBuffer.prefix(bytesRead)))
+                }
+                totalRead += Int64(bytesRead)
+                remaining -= Int64(bytesRead)
+            }
+            if totalRead == expectedSize {
+                var extraByte: UInt8 = 0
+                while true {
+                    let probe = read(fd, &extraByte, 1)
+                    if probe < 0 && errno == EINTR { continue }
+                    if probe < 0 {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    if probe > 0 {
+                        throw SoundIsolationError.assetVerificationFailed(
+                            "The file \(url.lastPathComponent) grew while it was read."
+                        )
+                    }
+                    break
+                }
+            }
+            return totalRead
         }
     }
 
