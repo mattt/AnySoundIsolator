@@ -1,4 +1,5 @@
 #if MLX
+    import Darwin
     import Foundation
     import Testing
 
@@ -100,6 +101,57 @@
                 #expect(FileManager.default.fileExists(atPath: firstBlob.path))
                 #expect(try Data(contentsOf: firstSnapshot) == firstData)
                 #expect(store.status(of: firstCheckpoint) == .installed)
+            }
+        }
+
+        /// Cleanup coordinates with cache locks and re-checks identity before removing, so an active writer
+        /// or a replacement made just before discard is never deleted.
+        @Test func cleanupLeavesLockedOrReplacedFilesIntact() async throws {
+            try await withTemporaryDirectory { root in
+                var corrupt = data
+                corrupt[0] ^= 0xFF
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: corrupt])
+                let store = server.makeStore(root: root)
+
+                // Install the bad blob into the cache via stub download (fails verification if we called install),
+                // so populate snapshot + blob directly with the expected blob name.
+                let blobsDir = store.cache.blobsDirectory(
+                    repo: .init(namespace: "example", name: "voice-isolator-test"),
+                    kind: .model
+                )
+                let snapshot = store.fileURL(for: checkpoint)
+                let blob = blobsDir.appending(path: checkpoint.sha256)
+                try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(
+                    at: snapshot.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try corrupt.write(to: blob)
+                try FileManager.default.createSymbolicLink(at: snapshot, withDestinationURL: blob)
+
+                // 1. Holding the cache lock prevents `discard` from deleting the contested entry.
+                let lockFD = try #require(InworldAssetStore.tryAcquireCacheLock(for: blob, in: store.cache))
+                await #expect {
+                    try await store.verifyAndRecord(checkpoint)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+                #expect(FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(FileManager.default.fileExists(atPath: blob.path))
+                flock(lockFD, LOCK_UN)
+                close(lockFD)
+
+                // 2. Replacing the snapshot with valid bytes right before `discard` preserves the replacement.
+                await #expect {
+                    try await store.verifyAndRecord(checkpoint) {
+                        try? data.write(to: blob, options: .atomic)
+                    }
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+                #expect(FileManager.default.fileExists(atPath: snapshot.path))
+                #expect(try Data(contentsOf: snapshot) == data)
             }
         }
 

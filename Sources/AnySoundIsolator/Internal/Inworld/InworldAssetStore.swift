@@ -8,6 +8,7 @@
 
 #if MLX
     import CryptoKit
+    import Darwin
     import Foundation
     import HuggingFace
     import Synchronization
@@ -265,11 +266,14 @@
         ///
         /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)``, a file system error,
         ///   or `CancellationError`.
-        func verifyAndRecord(_ checkpoint: InworldCheckpoint) async throws {
+        func verifyAndRecord(
+            _ checkpoint: InworldCheckpoint,
+            beforeDiscard: (@Sendable () -> Void)? = nil
+        ) async throws {
             try await files.run { [self] in
                 // Verify the pinned location, not the returned one,
                 // so that a response for another commit cannot satisfy the checkpoint.
-                let identity = try verify(checkpoint)
+                let identity = try verify(checkpoint, beforeDiscard: beforeDiscard)
                 try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
                 let record = VerificationMarker(
                     checkpoint: checkpoint,
@@ -288,9 +292,13 @@
         /// A file that changes during the check is not recorded as verified.
         ///
         /// - Returns: The identity of the file that was hashed.
-        private func verify(_ checkpoint: InworldCheckpoint) throws -> FileIdentity {
+        private func verify(
+            _ checkpoint: InworldCheckpoint,
+            beforeDiscard: (@Sendable () -> Void)? = nil
+        ) throws -> FileIdentity {
             let file = fileURL(for: checkpoint)
             func reject(_ reason: String, identity: FileIdentity) -> SoundIsolationError {
+                beforeDiscard?()
                 discard(file, of: checkpoint, rejectedIdentity: identity)
                 return .assetVerificationFailed("The model file \(checkpoint.path) failed verification: \(reason)")
             }
@@ -319,20 +327,53 @@
             return identity
         }
 
-        /// Removes the rejected snapshot entry, and removes the blob only when its name matches
-        /// the expected digest and its identity still matches the rejected file.
+        /// Coordinates with Hugging Face cache writers through the cache's `.locks` file before removing
+        /// a rejected snapshot entry and blob. Leaves entries alone if another writer holds the lock
+        /// or if the path no longer resolves to the rejected identity.
         private func discard(_ file: URL, of checkpoint: InworldCheckpoint, rejectedIdentity: FileIdentity) {
-            let target = file.resolvingSymlinksInPath()
             let blobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model).resolvingSymlinksInPath()
-            if Self.fileIdentity(file) == rejectedIdentity {
-                try? FileManager.default.removeItem(at: file)
+            let initialTarget = file.resolvingSymlinksInPath()
+            let lockTarget =
+                initialTarget.deletingLastPathComponent().path == blobs.path ? initialTarget : file
+            guard let lockFD = Self.tryAcquireCacheLock(for: lockTarget, in: cache) else {
+                // Another cache writer currently holds the lock; leave the entry rather than racing with it.
+                return
             }
+            defer {
+                flock(lockFD, LOCK_UN)
+                close(lockFD)
+            }
+            // Re-check identities while holding the cache lock so a replacement made before the lock is kept.
+            guard Self.fileIdentity(file) == rejectedIdentity else { return }
+            let target = file.resolvingSymlinksInPath()
+            try? FileManager.default.removeItem(at: file)
             if target.deletingLastPathComponent().path == blobs.path,
                 target.lastPathComponent == checkpoint.sha256,
                 Self.fileIdentity(target) == rejectedIdentity
             {
                 try? FileManager.default.removeItem(at: target)
             }
+        }
+
+        /// Acquires a non-blocking exclusive `flock` on the Hugging Face cache's `.locks` file for `path`.
+        /// Returns the open lock descriptor on success, or `nil` when contended or unavailable.
+        static func tryAcquireCacheLock(for path: URL, in cache: HubCache) -> Int32? {
+            let lockFile = cache.lockPath(for: path).appendingPathExtension("lock")
+            do {
+                try FileManager.default.createDirectory(
+                    at: lockFile.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+            } catch {
+                return nil
+            }
+            let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
+            guard fd >= 0 else { return nil }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                close(fd)
+                return nil
+            }
+            return fd
         }
 
         /// Keeps the files in the package's own cache out of device backups.

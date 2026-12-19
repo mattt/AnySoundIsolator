@@ -92,15 +92,18 @@
             BufferCacheLimit.acquire()
         }
 
-        /// Loads a checkpoint from a safetensors file whose metadata holds its configuration.
+        /// Loads a checkpoint from verified safetensors bytes.
         ///
-        /// - Throws: A ``SoundIsolationError`` when the file is not a checkpoint that the package runs,
-        ///   or an MLX error when the file cannot be read.
-        convenience init(contentsOf url: URL) throws {
-            let (arrays, metadata) = try loadArraysAndMetadata(url: url)
+        /// - Parameters:
+        ///   - data: The safetensors payload already read from a verified file handle.
+        ///   - name: The file name for error messages.
+        /// - Throws: A ``SoundIsolationError`` when the bytes are not a checkpoint that the package runs,
+        ///   or an MLX error when the payload cannot be parsed or evaluated.
+        convenience init(data: Data, name: String) throws {
+            let (arrays, metadata) = try loadArraysAndMetadata(data: data)
             guard let json = metadata["config"] else {
                 throw SoundIsolationError.unsupportedCheckpoint(
-                    "\(url.lastPathComponent) is not an Inworld checkpoint: its metadata has no configuration."
+                    "\(name) is not an Inworld checkpoint: its metadata has no configuration."
                 )
             }
             let configuration: InworldConfiguration
@@ -108,12 +111,12 @@
                 configuration = try JSONDecoder().decode(InworldConfiguration.self, from: Data(json.utf8))
             } catch {
                 throw SoundIsolationError.unsupportedCheckpoint(
-                    "The configuration in \(url.lastPathComponent) cannot be read: \(error.localizedDescription)"
+                    "The configuration in \(name) cannot be read: \(error.localizedDescription)"
                 )
             }
             let network = try Device.withDefaultDevice(.gpu) {
                 let network = try InworldNetwork(configuration: configuration, weights: arrays)
-                eval(Array(arrays.values))
+                try checkedEval(Array(arrays.values))
                 return network
             }
             let (chunk, overlap) = configuration.windowSamples
@@ -123,6 +126,55 @@
                 overlap: overlap,
                 forward: compile(inputs: [], outputs: []) { network($0) }
             )
+        }
+
+        /// Loads a checkpoint from a file URL by reading its bytes through a checked file handle.
+        ///
+        /// - Throws: A ``SoundIsolationError`` when the file is not a checkpoint that the package runs
+        ///   or changes while it is read, or an I/O or MLX error when the file cannot be read.
+        convenience init(contentsOf url: URL) throws {
+            guard let identity = InworldAssetStore.fileIdentity(url) else {
+                throw SoundIsolationError.assetsUnavailable("The Inworld checkpoint is not at \(url.path).")
+            }
+            let data = try Self.readVerifiedData(from: url, matching: identity)
+            try self.init(data: data, name: url.lastPathComponent)
+        }
+
+        /// Reads a file's bytes through one open file descriptor whose identity matches `expectedIdentity`
+        /// both before and after reading, closing path-swap races and avoiding filename extension restrictions.
+        nonisolated static func readVerifiedData(
+            from url: URL,
+            matching expectedIdentity: InworldAssetStore.FileIdentity,
+            afterOpen: (@Sendable () -> Void)? = nil
+        ) throws -> Data {
+            try Task.checkCancellation()
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            afterOpen?()
+            guard let before = InworldAssetStore.fileIdentity(descriptor: handle.fileDescriptor),
+                before == expectedIdentity
+            else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The checkpoint file \(url.lastPathComponent) changed before it was read."
+                )
+            }
+            var data = Data()
+            if before.size > 0, before.size <= Int64(Int.max) {
+                data.reserveCapacity(Int(before.size))
+            }
+            while true {
+                try Task.checkCancellation()
+                guard let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty else { break }
+                data.append(chunk)
+            }
+            guard InworldAssetStore.fileIdentity(descriptor: handle.fileDescriptor) == expectedIdentity,
+                Int64(data.count) == expectedIdentity.size
+            else {
+                throw SoundIsolationError.assetVerificationFailed(
+                    "The checkpoint file \(url.lastPathComponent) changed while it was read."
+                )
+            }
+            return data
         }
 
         // The last owner can be on any thread.
@@ -235,7 +287,7 @@
             contentsOf url: URL,
             expectedIdentity: InworldAssetStore.FileIdentity? = nil,
             beforeWaiting: (@Sendable () async -> Void)? = nil,
-            load: @escaping @Sendable (URL) async throws -> InworldRuntime = load(contentsOf:)
+            load: (@Sendable (URL) async throws -> InworldRuntime)? = nil
         ) async throws -> InworldRuntime {
             let key = key(for: url)
             if let expectedIdentity, key.identity != expectedIdentity {
@@ -277,24 +329,32 @@
                 // A caller that looked before it waited could miss a load that ended in between,
                 // and then load a second copy of the weights.
                 if let loaded = entries.withLock({ $0[key]?.runtime }) { return loaded }
-                // MLX selects the file format by the path extension,
-                // which the blob that a cache entry links to does not have.
-                let runtime = try await load(url)
-                // The key names the file that was at the location before the load, and MLX opened the location again.
-                // Weights of another file must not go under this key, where a later stream would find them.
-                guard Self.key(for: url) == key else {
-                    throw SoundIsolationError.assetVerificationFailed(
-                        "The checkpoint file \(url.lastPathComponent) changed while it was loaded."
-                    )
+                let runtime: InworldRuntime
+                if let load {
+                    runtime = try await load(url)
+                    guard Self.key(for: url) == key else {
+                        throw SoundIsolationError.assetVerificationFailed(
+                            "The checkpoint file \(url.lastPathComponent) changed while it was loaded."
+                        )
+                    }
+                } else {
+                    guard let identity = key.identity else {
+                        throw SoundIsolationError.assetsUnavailable(
+                            "The Inworld checkpoint is not at \(url.path)."
+                        )
+                    }
+                    // Read bytes through one file descriptor checked against `identity` before and after reading.
+                    let data = try Self.readVerifiedData(from: url, matching: identity)
+                    runtime = try await Self.load(data: data, name: url.lastPathComponent)
                 }
                 entries.withLock { $0[key]?.runtime = runtime }
                 return runtime
             }
         }
 
-        /// Loads a checkpoint file on ``InworldDevice``.
-        private nonisolated static func load(contentsOf url: URL) async throws -> InworldRuntime {
-            try await InworldRuntime(contentsOf: url)
+        /// Loads a checkpoint from verified bytes on ``InworldDevice``.
+        private nonisolated static func load(data: Data, name: String) async throws -> InworldRuntime {
+            try await InworldRuntime(data: data, name: name)
         }
 
         /// The number of entries in the table for the location of a file, for tests.

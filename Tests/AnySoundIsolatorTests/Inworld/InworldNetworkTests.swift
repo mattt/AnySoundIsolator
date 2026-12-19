@@ -540,6 +540,62 @@
             }
         }
 
+        /// Reading through an open checked file descriptor catches an A -> B -> A swap during open
+        /// as well as in-place edits during read, and supports checkpoints with non-`.safetensors` filenames.
+        @Test func verifiedByteLoadCatchesSwapAndSupportsArbitraryFilename() async throws {
+            try await withTemporaryDirectory { directory in
+                // 1. A valid checkpoint named `voice.bin` loads and isolates cleanly via `.file`.
+                let written = directory.appending(path: "small.safetensors")
+                let binCheckpoint = directory.appending(path: "voice.bin")
+                try InworldFixture.writeSmallCheckpoint(to: written)
+                try FileManager.default.moveItem(at: written, to: binCheckpoint)
+                let binModel = InworldSoundIsolationModel(assets: .file(binCheckpoint))
+                #expect(binModel.availability == .available)
+                let audio = try await SoundIsolator(model: binModel)
+                    .isolate(try TestAudio.buffer([TestAudio.voice(seconds: 0.05)]))
+                #expect(audio.buffer.frameLength == 2_400)
+
+                // 2. A file replaced with B for the open and restored to A afterward is rejected by `fstat`,
+                // even though the path points back to A when reading finishes.
+                let fileA = directory.appending(path: "a.safetensors")
+                let fileB = directory.appending(path: "b.safetensors")
+                let link = directory.appending(path: "active.safetensors")
+                try Data(repeating: 1, count: 64).write(to: fileA)
+                try Data(repeating: 2, count: 64).write(to: fileB)
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fileA)
+                let identityA = try #require(InworldAssetStore.fileIdentity(link))
+
+                // Redirect link to B before open, then restore link to A inside `afterOpen`!
+                try FileManager.default.removeItem(at: link)
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fileB)
+                #expect {
+                    _ = try InworldRuntime.readVerifiedData(from: link, matching: identityA) {
+                        try? FileManager.default.removeItem(at: link)
+                        try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: fileA)
+                    }
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .assetVerificationFailed
+                }
+                #expect(InworldAssetStore.fileIdentity(link) == identityA)
+
+                // 3. A truncated safetensors payload throws a `SoundIsolationError` instead of trapping in `eval`.
+                let truncated = directory.appending(path: "truncated.safetensors")
+                let fullBytes = try Data(contentsOf: binCheckpoint)
+                // Keep the valid JSON header and cut the tensor payload in half.
+                let headerLength = fullBytes.prefix(8).withUnsafeBytes { Int($0.load(as: UInt64.self)) }
+                let halfPayload = 8 + headerLength + (fullBytes.count - 8 - headerLength) / 2
+                try fullBytes.prefix(halfPayload).write(to: truncated)
+                let truncatedModel = InworldSoundIsolationModel(assets: .file(truncated))
+                await #expect {
+                    _ = try await truncatedModel.makeExecutor(
+                        for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                    )
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .backendFailure
+                }
+            }
+        }
+
         /// The last owner of a runtime can be on any thread.
         /// The runtime, with its compiled function, is released on the thread of `InworldDevice`.
         @Test func runtimeIsReleasedOnTheDeviceThread() async throws {
