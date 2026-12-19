@@ -155,18 +155,20 @@ public struct SoundIsolator: Sendable {
             background: background,
             options: options,
             progress: progress,
+            afterHeaderValidation: nil,
             afterClose: nil
         )
     }
 
-    /// Internal entry point with a test hook run right after closing staged files and before replacing destinations.
+    /// Internal entry point with test hooks run after header validation and right after closing staged files.
     func isolate(
         contentsOf source: URL,
         to destination: URL,
         background: URL? = nil,
         options: IsolationOptions = IsolationOptions(),
         progress: Progress? = nil,
-        afterClose: (@Sendable () -> Void)?
+        afterHeaderValidation: (@Sendable () -> Void)? = nil,
+        afterClose: (@Sendable () -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
         // Capture capabilities once for this file isolation call and check the sound before opening any file.
@@ -206,6 +208,7 @@ public struct SoundIsolator: Sendable {
             await reader.close()
             throw error
         }
+        afterHeaderValidation?()
         progress?.totalUnitCount = frameCount
         progress?.completedUnitCount = 0
 

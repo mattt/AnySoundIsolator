@@ -452,6 +452,49 @@ import Testing
         } throws: { error in
             (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
         }
+        // Unsupported-rate input containing NaN fails with `.unsupportedAudioFormat` before `Intake` runs,
+        // proving format validation precedes sample conversion for both buffer and stream isolation.
+        var nan44 = mono44
+        nan44[0] = .nan
+        let nan44Buffer = try TestAudio.buffer([nan44], sampleRate: 44_100)
+        await #expect {
+            _ = try await strictIsolator.isolate(nan44Buffer)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        await #expect {
+            for try await _ in strictIsolator.streamIsolation(of: Buffers([nan44Buffer])) {}
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        // Direct public `SoundIsolationRequest.validate(for:)` checks.
+        #expect {
+            try SoundIsolationRequest(
+                sound: SoundIsolator.Sound(rawValue: "music"),
+                sampleRate: 48_000,
+                channelCount: 1
+            ).validate(for: strictMonoCaps)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
+        }
+        #expect {
+            try SoundIsolationRequest(sound: .voice, sampleRate: .nan, channelCount: 1).validate(for: strictMonoCaps)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .invalidAudio
+        }
+        #expect {
+            try SoundIsolationRequest(sound: .voice, sampleRate: 44_100, channelCount: 1).validate(for: strictMonoCaps)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        #expect {
+            try SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 2).validate(for: strictMonoCaps)
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+        try SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1).validate(for: strictMonoCaps)
+        try SoundIsolationRequest(sound: .voice, sampleRate: 44_100, channelCount: 2)
+            .validate(for: SoundIsolationCapabilities())
         #expect(await strictExecutors.value == 0)
 
         // 48 kHz mono succeeds even with `.perChannel` (tuning option is ignored on mono input).
@@ -937,12 +980,49 @@ import Testing
         withExtendedLifetime(failed) {}
     }
 
-    /// Overlapping `next()` calls on two copies of the same stream iterator are rejected with `.invalidState`.
+    /// Overlapping `next()` calls on two copies of the same stream iterator are rejected with `.invalidState`,
+    /// without allowing the overlapping call to enter the underlying source.
     @MainActor @Test func overlappingCallsOnCopiedStreamIteratorThrowInvalidState() async throws {
+        struct OverlapEnteredSourceError: Error {}
+        final class RejectOverlapSource: AsyncSequence, Sendable {
+            typealias Element = AudioInput
+            let base: AsyncStream<AudioInput>
+            let activeCalls = Mutex(0)
+            let onEnter: @Sendable () -> Void
+
+            init(base: AsyncStream<AudioInput>, onEnter: @escaping @Sendable () -> Void) {
+                self.base = base
+                self.onEnter = onEnter
+            }
+
+            struct AsyncIterator: AsyncIteratorProtocol {
+                var base: AsyncStream<AudioInput>.AsyncIterator
+                let source: RejectOverlapSource
+
+                mutating func next() async throws -> AudioInput? {
+                    let entered = source.activeCalls.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if entered > 1 {
+                        source.activeCalls.withLock { $0 -= 1 }
+                        throw OverlapEnteredSourceError()
+                    }
+                    defer { source.activeCalls.withLock { $0 -= 1 } }
+                    source.onEnter()
+                    return await base.next()
+                }
+            }
+
+            func makeAsyncIterator() -> AsyncIterator {
+                AsyncIterator(base: base.makeAsyncIterator(), source: self)
+            }
+        }
+
         let (buffers, continuation) = AsyncStream<AudioInput>.makeStream()
         defer { continuation.finish() }
         let requests = Mutex(0)
-        let source = CountedSource(base: buffers) { requests.withLock { $0 += 1 } }
+        let source = RejectOverlapSource(base: buffers) { requests.withLock { $0 += 1 } }
         var first = SoundIsolator(model: StandInModel()).streamIsolation(of: source).makeAsyncIterator()
         var copy = first
 
@@ -1141,6 +1221,44 @@ import Testing
             _ = try await isolator.isolate(try TestAudio.buffer([Array(input.prefix(128))]))
         } throws: { error in
             (error as? SoundIsolationError)?.kind == .invalidResult
+        }
+    }
+
+    /// Finite alternating extreme outputs from an executor running at another sample rate can ring past
+    /// `Float.greatestFiniteMagnitude` during output resampling; the post-resampler check rejects that
+    /// nonfinite output as `.invalidResult`.
+    @Test func resampledNonfiniteOutputIsInvalidResult() async throws {
+        struct ExtremeOutputExecutor: SoundIsolationExecutor {
+            let sampleRate: Double = 44_100
+            let channelCount = 1
+            let latency = 0
+
+            func process(_ input: AudioSamples) throws -> AudioSamples {
+                // A step edge at Float.greatestFiniteMagnitude triggers Gibbs ringing past Float.greatestFiniteMagnitude
+                // during 44.1 kHz -> 48 kHz sinc resampling, producing +/-infinity from finite executor samples.
+                let squareWave = (0 ..< input.frameCount).map {
+                    ($0 / 16).isMultiple(of: 2) ? Float.greatestFiniteMagnitude : -Float.greatestFiniteMagnitude
+                }
+                return try AudioSamples(channels: [squareWave])
+            }
+
+            func finish() throws -> AudioSamples {
+                try AudioSamples(channelCount: 1)
+            }
+        }
+        struct ExtremeOutputModel: SoundIsolationModel {
+            var availability: Availability<Never> { .available }
+            func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
+                ExtremeOutputExecutor()
+            }
+        }
+
+        let isolator = SoundIsolator(model: ExtremeOutputModel())
+        await #expect {
+            _ = try await isolator.isolate(try TestAudio.buffer([Array(input.prefix(1_024))], sampleRate: 48_000))
+        } throws: { error in
+            guard let error = error as? SoundIsolationError, error.kind == .invalidResult else { return false }
+            return error.message.contains("Resampling")
         }
     }
 

@@ -689,6 +689,21 @@ import Testing
         #expect(try Data(contentsOf: background) == keptBackground)
         #expect(try Self.names(in: directory) == ["background.wav", "source44k.wav", "voice.wav"])
 
+        // Using an unwritable destination directory distinguishes pre-staging validation (`.unsupportedAudioFormat`)
+        // from a staging failure (`.backendFailure`) even for 0-frame files.
+        let unwritableDirectory = directory.appending(path: "read-only", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: unwritableDirectory, withIntermediateDirectories: true)
+        #expect(chmod(unwritableDirectory.path, 0o500) == 0)
+        defer { _ = chmod(unwritableDirectory.path, 0o700) }
+        await #expect {
+            try await isolator.isolate(
+                contentsOf: source,
+                to: unwritableDirectory.appending(path: "voice.wav")
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedAudioFormat
+        }
+
         // File streaming also rejects an empty or 1-frame file whose header violates model capabilities.
         await #expect {
             for try await _ in isolator.streamIsolation(contentsOf: source) {}
@@ -787,29 +802,26 @@ import Testing
         #expect(try Self.names(in: directory) == ["background.caf", "source.caf", "voice.caf"])
     }
 
-    /// Reusing one open `AudioFileReader` keeps reading the originally checked file even if the path is replaced.
+    /// Production file isolation reuses one open `AudioFileReader` after header validation, so replacing
+    /// the source path between header validation and block reading still isolates the originally validated audio.
     @Test func sharedReaderReadsOriginalOpenFileAfterPathReplacement() async throws {
         let directory = try TestAudio.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = directory.appending(path: "source.wav")
+        let voice = directory.appending(path: "voice.wav")
         let original = TestAudio.voice(seconds: 0.2, sampleRate: 48_000, seed: 1)
         let replacement = TestAudio.voice(seconds: 0.2, sampleRate: 44_100, seed: 2)
         try TestAudio.write([original], to: source, sampleRate: 48_000)
 
-        let reader = AudioFileReader(url: source, blockSize: 4_096)
-        let header = try await reader.openHeader()
-        #expect(header.format.sampleRate == 48_000)
-
-        // Replace the file at `source` atomically with a different sample rate and audio.
-        let temp = directory.appending(path: "replacement.wav")
-        try TestAudio.write([replacement], to: temp, sampleRate: 44_100)
-        _ = try FileManager.default.replaceItemAt(source, withItemAt: temp)
+        let replacementFile = directory.appending(path: "replacement.wav")
+        try TestAudio.write([replacement], to: replacementFile, sampleRate: 44_100)
 
         let isolator = SoundIsolator(model: StandInModel(gain: 1))
-        let result = try await TestAudio.collect(
-            isolator.streamIsolation(of: AudioFileBuffers(reader: reader, url: source))
-        )
-        #expect(result.isolated == [original])
+        try await isolator.isolate(contentsOf: source, to: voice) {
+            // Atomically replace `source` on disk after header validation and before block reading.
+            _ = try? FileManager.default.replaceItemAt(source, withItemAt: replacementFile)
+        }
+        #expect(try await TestAudio.read(voice) == [original])
     }
 
     /// Two new names that the volume treats as one name are one destination,
