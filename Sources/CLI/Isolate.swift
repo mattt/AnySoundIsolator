@@ -39,9 +39,9 @@ struct Isolate: CancellableCommand {
         let started = clock.now
         #if DEBUG
             try await model.isolator().isolate(
-                contentsOf: URL(fileURLWithPath: input),
-                to: URL(fileURLWithPath: output),
-                background: background.map { URL(fileURLWithPath: $0) },
+                contentsOf: fileURL(input),
+                to: fileURL(output),
+                background: background.map(fileURL),
                 options: IsolationOptions(channelPolicy: channelPolicy),
                 progress: progress,
                 afterStaging: DebugHold.hook(named: "SILENCE_STAGED_HOLD_FILE"),
@@ -49,9 +49,9 @@ struct Isolate: CancellableCommand {
             )
         #else
             try await model.isolator().isolate(
-                contentsOf: URL(fileURLWithPath: input),
-                to: URL(fileURLWithPath: output),
-                background: background.map { URL(fileURLWithPath: $0) },
+                contentsOf: fileURL(input),
+                to: fileURL(output),
+                background: background.map(fileURL),
                 options: IsolationOptions(channelPolicy: channelPolicy),
                 progress: progress
             )
@@ -61,6 +61,16 @@ struct Isolate: CancellableCommand {
         let message = String(format: "Isolated %lld frames in %.2f s.\n", progress.completedUnitCount, seconds)
         FileHandle.standardError.write(Data(message.utf8))
     }
+}
+
+/// The location that a path argument names, with the links in its directory resolved.
+///
+/// `URL(fileURLWithPath:)` removes a `..` from a relative path as text.
+/// After a link to a directory, the result can name another file than the file system does.
+private func fileURL(_ path: String) -> URL {
+    let absolute = path.hasPrefix("/") ? path : "\(FileManager.default.currentDirectoryPath)/\(path)"
+    let url = URL(fileURLWithPath: absolute)
+    return url.deletingLastPathComponent().resolvingSymlinksInPath().appending(path: url.lastPathComponent)
 }
 
 #if DEBUG
