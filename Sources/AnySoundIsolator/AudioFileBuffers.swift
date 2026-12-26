@@ -552,14 +552,14 @@ struct StagedAudioFile {
     ///
     /// It is in the destination's directory, so the move stays on one volume and is atomic.
     /// It keeps the destination's extension, which selects the file type.
+    /// The rest of its name is not the destination's, which can already be as long as the volume allows.
     let temporary: URL
     private let file: AVAudioFile
 
     init(destination: URL, format: AVAudioFormat) throws {
         self.destination = destination
-        let name = ".\(destination.deletingPathExtension().lastPathComponent).\(UUID().uuidString)"
         self.temporary = destination.deletingLastPathComponent()
-            .appending(path: name)
+            .appending(path: ".AnySoundIsolator.\(UUID().uuidString)")
             .appendingPathExtension(destination.pathExtension)
         do {
             self.file = try AudioFile.create(temporary, format: format)

@@ -771,6 +771,18 @@ import Testing
         #expect(try Self.names(in: directory) == before)
     }
 
+    /// The temporary file's name does not depend on the destination's,
+    /// so every name that the volume accepts for the destination works.
+    @Test(arguments: [217, 218, 255])
+    func longDestinationNameIsAccepted(byteCount: Int) async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let name = String(repeating: "v", count: byteCount - 4) + ".wav"
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: directory.appending(path: name))
+        #expect(try Self.names(in: directory) == ["source.wav", name])
+    }
+
     /// Unsupported AAC encoder formats are reported as `unsupportedAudioFormat` before staging files,
     /// distinct from I/O errors such as an unwritable directory (`backendFailure`).
     @Test func encoderFormatRefusalIsDistinctFromIOFailure() async throws {
