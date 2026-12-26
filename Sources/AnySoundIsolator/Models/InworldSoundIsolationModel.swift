@@ -215,11 +215,12 @@
         /// A cached file with a confirmed size or digest mismatch is removed,
         /// with the checkpoint's blob if that also fails the check, and downloaded again in the same call,
         /// unless another process has replaced it in the meantime; that file is then verified and used.
+        /// A corrupt blob without an entry for the file is also removed and downloaded again.
         /// Requests that run at the same time share one download.
         ///
         /// Some failures need a second call.
-        /// When the cache holds a corrupt blob and no entry for the file, or a download fails verification,
-        /// installation removes the file and throws, and the next call downloads it.
+        /// When a download fails verification, or another process leaves a corrupt blob
+        /// while installation waits for it, installation removes the file and throws, and the next call downloads it.
         /// When the cached file fails verification while another process holds the cache's lock for it,
         /// or the file changes while it is verified, installation throws at once and removes nothing.
         ///

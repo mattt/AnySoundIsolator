@@ -56,8 +56,9 @@
     ///
     /// The store differs from those two in three ways.
     /// An installation that finds a snapshot entry with a confirmed mismatch removes it and downloads in one run.
-    /// A file that is rejected after the download step needs a second run:
-    /// a download that fails verification, or a corrupt blob without an entry, which the cache links again.
+    /// An installation that finds no entry checks the checkpoint's own blob and removes a corrupt one,
+    /// because the cache links or copies a blob that exists instead of downloading the file.
+    /// A file that is rejected after the download step needs a second run.
     /// The store removes a rejected file only while it holds the cache's lock for the blob,
     /// and only when the entry is still the file that failed.
     /// A lookup error other than an absent file propagates before any request.
@@ -233,9 +234,12 @@
         /// If a writer holds the lock for the blob, the discard removes nothing;
         /// the entry is still there, so the installation sends no request and throws the mismatch at once.
         ///
+        /// When the cache has a blob and no entry, it links or copies the blob and sends no request for the contents.
+        /// The installation therefore checks such a blob first and removes it for a confirmed mismatch.
+        ///
         /// A file that is rejected after the download step is discarded, and the installation throws.
-        /// That file is a download with wrong contents, or a blob that was in the cache without an entry:
-        /// the cache links or copies such a blob and sends no request for the contents.
+        /// That file is a download with wrong contents, or a blob that another writer left
+        /// while the installation waited for the lock.
         /// The next installation downloads the file.
         ///
         /// swift-huggingface publishes the file. When the server's `HEAD` response has an ETag,
@@ -249,13 +253,16 @@
         ///   - checkpoint: The file to install.
         ///   - beforeDiscard: Runs after a cached file fails verification and before it is discarded.
         ///     Tests replace it.
+        ///   - beforeBlobRemoval: Runs after the check of the checkpoint's own blob and before its removal.
+        ///     Tests replace it.
         /// - Returns: The location of the file in the cache.
         /// - Throws: ``SoundIsolationError/assetVerificationFailed(_:)``, a download error,
         ///   a file system error, or `CancellationError`.
         @discardableResult
         func install(
             _ checkpoint: InworldCheckpoint,
-            beforeDiscard: (@Sendable () -> Void)? = nil
+            beforeDiscard: (@Sendable () -> Void)? = nil,
+            beforeBlobRemoval: (@Sendable () -> Void)? = nil
         ) async throws -> URL {
             let installation = installation(for: checkpoint)
             return try await installation.work.value { [self] in
@@ -272,8 +279,15 @@
                 // Verify a file that is already in the cache without a request.
                 // A lookup error other than an absent file ends the installation before any download.
                 let isVerified = try await files.run { [self] in
-                    guard try Self.lookupRegularFileIdentity(file) != nil else { return false }
-                    return try verify(checkpoint, beforeDiscard: beforeDiscard) == nil
+                    guard try Self.lookupRegularFileIdentity(file) != nil else {
+                        try discardCorruptBlobWithoutEntry(checkpoint, beforeBlobRemoval: beforeBlobRemoval)
+                        return false
+                    }
+                    return try verify(
+                        checkpoint,
+                        beforeDiscard: beforeDiscard,
+                        beforeBlobRemoval: beforeBlobRemoval
+                    ) == nil
                 }
                 if isVerified {
                     progress.completedUnitCount = checkpoint.size
@@ -346,7 +360,8 @@
         private func verify(
             _ checkpoint: InworldCheckpoint,
             afterFirstCheck: (@Sendable () -> Void)? = nil,
-            beforeDiscard: (@Sendable () -> Void)? = nil
+            beforeDiscard: (@Sendable () -> Void)? = nil,
+            beforeBlobRemoval: (@Sendable () -> Void)? = nil
         ) throws -> String? {
             let file = fileURL(for: checkpoint)
             let identity: FileIdentity
@@ -360,7 +375,7 @@
             }
             if let mismatch {
                 beforeDiscard?()
-                try discard(checkpoint, rejected: identity)
+                try discard(checkpoint, rejected: identity, beforeBlobRemoval: beforeBlobRemoval)
                 return mismatch
             }
             try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
@@ -447,7 +462,11 @@
         ///
         /// - Throws: `CancellationError` when the task is cancelled during the check of the blob.
         ///   Nothing is removed then.
-        private func discard(_ checkpoint: InworldCheckpoint, rejected: FileIdentity) throws {
+        private func discard(
+            _ checkpoint: InworldCheckpoint,
+            rejected: FileIdentity,
+            beforeBlobRemoval: (@Sendable () -> Void)?
+        ) throws {
             let entry = fileURL(for: checkpoint)
             let blob = blobURL(for: checkpoint)
             guard let lock = Self.tryAcquireCacheLock(for: blob, in: cache) else { return }
@@ -461,18 +480,52 @@
             if target.deletingLastPathComponent().path == blobs.path, target.lastPathComponent == checkpoint.sha256 {
                 try? FileManager.default.removeItem(at: target)
             } else {
-                do {
-                    let (identity, mismatch) = try Self.check(blob, against: checkpoint)
-                    if mismatch != nil, Self.fileIdentity(blob) == identity {
-                        try? FileManager.default.removeItem(at: blob)
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // The blob is absent, or its check could not finish. It stays as it is.
-                }
+                try removeCorruptBlob(of: checkpoint, beforeBlobRemoval: beforeBlobRemoval)
             }
             try? FileManager.default.removeItem(at: entry)
+        }
+
+        /// Removes the checkpoint's own blob when it fails verification and the cache has no entry for it.
+        ///
+        /// When a writer holds the cache's lock for the blob, the store changes nothing.
+        /// The download step then waits for that writer.
+        private func discardCorruptBlobWithoutEntry(
+            _ checkpoint: InworldCheckpoint,
+            beforeBlobRemoval: (@Sendable () -> Void)?
+        ) throws {
+            let blob = blobURL(for: checkpoint)
+            // Without a blob there is nothing to check, so the cache gets no lock file.
+            guard Self.fileIdentity(blob) != nil, let lock = Self.tryAcquireCacheLock(for: blob, in: cache) else {
+                return
+            }
+            defer {
+                flock(lock, LOCK_UN)
+                close(lock)
+            }
+            try removeCorruptBlob(of: checkpoint, beforeBlobRemoval: beforeBlobRemoval)
+        }
+
+        /// Checks the checkpoint's own blob, and removes it for a confirmed mismatch
+        /// when it is still the file that was read. The caller holds the cache's lock for the blob.
+        ///
+        /// - Throws: `CancellationError` when the task is cancelled during the check.
+        private func removeCorruptBlob(
+            of checkpoint: InworldCheckpoint,
+            beforeBlobRemoval: (@Sendable () -> Void)?
+        ) throws {
+            let blob = blobURL(for: checkpoint)
+            do {
+                let (identity, mismatch) = try Self.check(blob, against: checkpoint)
+                guard mismatch != nil else { return }
+                beforeBlobRemoval?()
+                if Self.fileIdentity(blob) == identity {
+                    try? FileManager.default.removeItem(at: blob)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // The blob is absent, or its check could not finish. It stays as it is.
+            }
         }
 
         /// Takes the Hugging Face cache's lock for a location, without waiting.

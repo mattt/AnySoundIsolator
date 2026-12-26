@@ -246,13 +246,14 @@
 
         /// Cancellation during the last GPU render of `process(_:)` or `finish()` throws `CancellationError`
         /// and leaves the executor's state unchanged.
-        @Test func callCancelledDuringRenderThrowsAndPreservesState() async throws {
-            let started = Mutex(false)
+        @Test(.timeLimit(.minutes(5))) func callCancelledDuringRenderThrowsAndPreservesState() async throws {
+            // An element for each render that starts.
+            let (starts, start) = AsyncStream<Void>.makeStream()
             let gate = DispatchSemaphore(value: 0)
             let blockNext = Mutex(true)
             let runtime = await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { samples in
                 if blockNext.withLock({ $0 }) {
-                    started.withLock { $0 = true }
+                    start.yield()
                     gate.wait()
                 }
                 return samples * 0.5
@@ -264,7 +265,7 @@
 
             // Cancel during the only (last) window render in `process(_:)`.
             let processTask = Task { try await executor.process(piece) }
-            try await waitUntil("process render starts") { started.withLock { $0 } }
+            for await _ in starts { break }
             processTask.cancel()
             gate.signal()
             await #expect(throws: CancellationError.self) { _ = try await processTask.value }
@@ -276,10 +277,9 @@
 
             // Now add trailing samples and cancel during `finish()`'s render.
             _ = try await executor.process(try AudioSamples(channels: [[9, 10]]))
-            started.withLock { $0 = false }
             blockNext.withLock { $0 = true }
             let finishTask = Task { try await executor.finish() }
-            try await waitUntil("finish render starts") { started.withLock { $0 } }
+            for await _ in starts { break }
             finishTask.cancel()
             gate.signal()
             await #expect(throws: CancellationError.self) { _ = try await finishTask.value }

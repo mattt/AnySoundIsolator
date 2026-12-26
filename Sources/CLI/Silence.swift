@@ -46,7 +46,7 @@ extension CancellableCommand {
                 // The test sends the signal after it sees the file.
                 // In a full test run, the test's task can wait about 30 seconds for a thread,
                 // so the wait here is as long as the time limit of the test suite.
-                let deadline = ContinuousClock.now + .seconds(120)
+                let deadline = ContinuousClock.now + .seconds(300)
                 while !signals.hasSignalled && ContinuousClock.now < deadline {
                     try? await Task.sleep(for: .milliseconds(5))
                 }

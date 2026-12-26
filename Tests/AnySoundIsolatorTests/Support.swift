@@ -540,13 +540,14 @@ actor StandInExecutor: SoundIsolationExecutor {
 /// such as a call that waits in a queue.
 ///
 /// The wait has a limit, so a state that never comes fails the test instead of stopping the run.
+/// In a full test run on a busy machine, a task can wait tens of seconds for a thread, so the limit is long.
 ///
 /// The wait runs on the caller's actor, so a test on the main actor can wait for state there.
 ///
 /// - Throws: ``WaitTimedOut`` when the condition is still false after the limit.
 nonisolated(nonsending) func waitUntil(
     _ description: String,
-    limit: Duration = .seconds(10),
+    limit: Duration = .seconds(90),
     _ condition: () async -> Bool
 ) async throws {
     let deadline = ContinuousClock.now + limit

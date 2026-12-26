@@ -284,12 +284,13 @@ It verifies a valid existing cached file without downloading it again.
 If the cached file has a confirmed size or digest mismatch,
 installation removes it, and the checkpoint's blob if that also fails the check,
 and then downloads and verifies the file in the same call.
+A corrupt blob without an entry for the file is also removed first.
 A valid blob stays, and installation uses it without a download.
 If another process has replaced the file in the meantime, installation verifies and uses that file.
 
 Some failures need a second call:
 
-- The cache holds a corrupt blob and no entry for the file.
+- Another process leaves a corrupt blob while installation waits for it.
   The cache reuses the blob without a download.
   Installation rejects it, removes it, and throws; the next call downloads the file.
 - A downloaded file fails verification. Installation removes it and throws.

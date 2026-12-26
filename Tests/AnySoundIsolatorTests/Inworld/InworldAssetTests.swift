@@ -285,6 +285,65 @@
             }
         }
 
+        /// A corrupt blob without a snapshot entry is removed before the download step,
+        /// so one installation repairs the cache.
+        /// The cache would otherwise link or copy the blob, which exists, instead of downloading the file.
+        @Test func corruptBlobWithoutAnEntryIsReplacedInOneInstallation() async throws {
+            try await withTemporaryDirectory { root in
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+                let blob = store.blobURL(for: checkpoint)
+                try FileManager.default.createDirectory(
+                    at: blob.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try data.prefix(1_000).write(to: blob)
+
+                try await store.install(checkpoint)
+                #expect(server.downloadCount(of: checkpoint.path) == 1)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: blob) == data)
+                #expect(try Data(contentsOf: store.fileURL(for: checkpoint)) == data)
+            }
+        }
+
+        /// A writer that does not take the cache's lock can replace a corrupt blob
+        /// after the store has read it and before the store removes it.
+        /// The new blob is another file, so it stays, and the installation uses it without a download.
+        @Test(arguments: [true, false])
+        func blobReplacedAfterItsCheckIsKept(hasCopiedEntry: Bool) async throws {
+            try await withTemporaryDirectory { root in
+                let data = data
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+                let blob = store.blobURL(for: checkpoint)
+                let snapshot = store.fileURL(for: checkpoint)
+                for file in hasCopiedEntry ? [blob, snapshot] : [blob] {
+                    try FileManager.default.createDirectory(
+                        at: file.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try data.prefix(1_000).write(to: file)
+                }
+
+                let replacement = Mutex<InworldAssetStore.FileIdentity?>(nil)
+                try await store.install(
+                    checkpoint,
+                    beforeBlobRemoval: {
+                        try? data.write(to: blob, options: .atomic)
+                        replacement.withLock { $0 = InworldAssetStore.fileIdentity(blob) }
+                    }
+                )
+                let identity = try #require(replacement.withLock { $0 })
+                #expect(InworldAssetStore.fileIdentity(blob) == identity)
+                #expect(server.downloadCount(of: checkpoint.path) == 0)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(try Data(contentsOf: snapshot) == data)
+            }
+        }
+
         /// A new store, as in a new `silence prepare` process, repairs the cache in one installation:
         /// from an entry that links to a corrupt blob, and from a corrupt regular file at the entry's location.
         @Test func freshStoreRecoversFromRejectedSnapshotInSingleInstall() async throws {
@@ -391,8 +450,7 @@
                 #expect(!FileManager.default.fileExists(atPath: blob.path))
                 let installation = Task { try await store.install(checkpoint) }
                 // The request for the file's metadata comes before the wait for the lock.
-                // In a full test run, the installation's task can wait tens of seconds for a thread.
-                try await waitUntil("the installation asks for the file", limit: .seconds(90)) {
+                try await waitUntil("the installation asks for the file") {
                     server.requests.contains { $0.method == "HEAD" }
                 }
                 #expect(!Self.hasEntry(at: snapshot))
@@ -636,7 +694,8 @@
 
                         let timedOut = Mutex(false)
                         let watchdog = Task {
-                            try? await Task.sleep(for: .seconds(5))
+                            // The child has a process to start and a test bundle to load, also on a busy machine.
+                            try? await Task.sleep(for: .seconds(60))
                             if process.isRunning {
                                 timedOut.withLock { $0 = true }
                                 kill(process.processIdentifier, SIGKILL)

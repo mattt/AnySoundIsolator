@@ -74,7 +74,7 @@ struct Isolate: CancellableCommand {
         /// Returns a hook for the point that an environment variable names, or `nil` when the variable is not set.
         ///
         /// The hook acts the first time that it runs. It must run in the command's task.
-        /// The wait ends without cancellation after 120 seconds, the time limit of the test suite.
+        /// The wait ends without cancellation after 300 seconds, the time limit of the test suite.
         static func hook(named variable: String) -> (@Sendable () -> Void)? {
             guard let path = ProcessInfo.processInfo.environment[variable] else { return nil }
             let hasRun = Mutex(false)
@@ -85,7 +85,7 @@ struct Isolate: CancellableCommand {
                 }
                 guard isFirst else { return }
                 FileManager.default.createFile(atPath: path, contents: nil)
-                let deadline = ContinuousClock.now + .seconds(120)
+                let deadline = ContinuousClock.now + .seconds(300)
                 while !Task.isCancelled && ContinuousClock.now < deadline { usleep(5_000) }
             }
         }
