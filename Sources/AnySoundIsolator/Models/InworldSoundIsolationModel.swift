@@ -195,8 +195,11 @@
             #if arch(arm64)
                 switch assets.storage {
                 case .builtIn:
-                    if store.isInstalling(checkpoint) { return .unavailable(.assetsInstalling) }
-                    return store.status(of: checkpoint) == .installed ? .available : .unavailable(.assetsNotInstalled)
+                    // A verified file is usable while an installation runs, so the installation is only a reason.
+                    // It is read first: an installation that ends between the two reads leaves a verified file.
+                    let isInstalling = store.isInstalling(checkpoint)
+                    if store.status(of: checkpoint) == .installed { return .available }
+                    return .unavailable(isInstalling ? .assetsInstalling : .assetsNotInstalled)
                 case .file(let url):
                     // MLX loads from a file URL only, and it stops the program for another URL.
                     return url.isFileURL && InworldAssetStore.fileIdentity(url) != nil
@@ -278,11 +281,7 @@
             #if arch(arm64)
                 switch assets.storage {
                 case .builtIn:
-                    if store.isInstalling(checkpoint) {
-                        throw SoundIsolationError.assetsUnavailable(
-                            "The Inworld checkpoint is not installed. Install it with assetInstallationRequest()."
-                        )
-                    }
+                    // An installation removes the record of the verification before it changes the file.
                     guard let identity = store.verifiedIdentity(of: checkpoint) else {
                         throw SoundIsolationError.assetsUnavailable(
                             "The Inworld checkpoint is not installed. Install it with assetInstallationRequest()."
