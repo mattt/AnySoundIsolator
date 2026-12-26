@@ -458,7 +458,27 @@ enum AudioFile {
             || code == kExtAudioFileError_MaxPacketSizeUnknown
     }
 
+    /// The bytes of a format's `AudioChannelLayout`, with its channel descriptions,
+    /// or `nil` for mono, for stereo, and for a layout that names no speakers.
+    private static func layoutData(of format: AVAudioFormat) -> Data? {
+        guard format.channelCount > 2, let layout = format.channelLayout else { return nil }
+        // The high half of a tag names the layout, and the low half is the number of channels.
+        let name = layout.layoutTag & 0xFFFF_0000
+        guard name != kAudioChannelLayoutTag_DiscreteInOrder, name != kAudioChannelLayoutTag_Unknown else {
+            return nil
+        }
+        // `AudioChannelLayout.sizeInBytes(maximumDescriptions:)` stops the program for a layout without descriptions.
+        let descriptions = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) ?? 0
+        let count = Int(layout.layout.pointee.mNumberChannelDescriptions)
+        let size = descriptions + count * MemoryLayout<AudioChannelDescription>.stride
+        return Data(bytes: layout.layout, count: size)
+    }
+
     /// Creates a file whose type comes from the path extension of its location.
+    ///
+    /// A file with three or more channels has the speaker layout of `format`.
+    /// A CAF file holds every layout. A WAV file holds those whose channels are in the order of its channel mask,
+    /// and `AVAudioFile` writes another layout there as discrete channels.
     ///
     /// WAV and CAF files hold Float32 samples, so they hold the isolator's output exactly.
     /// An M4A file holds AAC, which is smaller and not exact.
@@ -467,6 +487,7 @@ enum AudioFile {
             AVSampleRateKey: format.sampleRate,
             AVNumberOfChannelsKey: Int(format.channelCount),
         ]
+        if let layout = layoutData(of: format) { settings[AVChannelLayoutKey] = layout }
         switch url.pathExtension.lowercased() {
         case "wav", "caf":
             settings[AVFormatIDKey] = kAudioFormatLinearPCM

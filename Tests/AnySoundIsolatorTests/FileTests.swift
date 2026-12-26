@@ -585,6 +585,73 @@ import Testing
         #expect(try AVAudioFile(forReading: voice).length == AVAudioFramePosition(count))
     }
 
+    /// Output with three or more channels has the source's speaker layout,
+    /// so that a player puts the center and the surround channels where the source has them.
+    @Test(arguments: ["wav", "caf"], [kAudioChannelLayoutTag_MPEG_5_1_A, kAudioChannelLayoutTag_MPEG_3_0_A])
+    func outputKeepsTheChannelLayout(type: String, tag: AudioChannelLayoutTag) async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.caf")
+        let voice = directory.appending(path: "voice.\(type)")
+        let background = directory.appending(path: "background.\(type)")
+        let layout = try #require(AVAudioChannelLayout(layoutTag: tag))
+        try Self.write(layout: layout, to: source)
+
+        try await SoundIsolator(model: StandInModel()).isolate(
+            contentsOf: source,
+            to: voice,
+            background: background,
+            options: IsolationOptions(channelPolicy: .perChannel)
+        )
+        for output in [voice, background] {
+            #expect(try AVAudioFile(forReading: output).processingFormat.channelLayout?.layoutTag == tag)
+        }
+        let input = try await TestAudio.read(source)
+        #expect(try await TestAudio.read(voice) == input.map { channel in channel.map { $0 * 0.5 } })
+    }
+
+    /// A layout that describes each channel, instead of a tag, keeps its descriptions.
+    @Test func outputKeepsChannelDescriptions() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.caf")
+        let voice = directory.appending(path: "voice.caf")
+        let labels = [kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_LFEScreen]
+        let list = AudioChannelLayout.allocate(maximumDescriptions: labels.count)
+        defer { free(list.unsafeMutablePointer) }
+        list.unsafeMutablePointer.pointee.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions
+        for (index, label) in labels.enumerated() { list[index].mChannelLabel = label }
+        let layout = AVAudioChannelLayout(layout: list.unsafePointer)
+        try Self.write(layout: layout, to: source)
+
+        try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: voice)
+        let input = try #require(try AVAudioFile(forReading: source).processingFormat.channelLayout)
+        #expect(input.layoutTag == kAudioChannelLayoutTag_UseChannelDescriptions)
+        #expect(try AVAudioFile(forReading: voice).processingFormat.channelLayout == input)
+    }
+
+    /// Writes a short CAF file with a channel layout, without the package's own writer.
+    private static func write(layout: AVAudioChannelLayout, to url: URL) throws {
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: layout
+        )
+        let channels = (0 ..< Int(format.channelCount)).map { TestAudio.voice(seconds: 0.1, seed: UInt64($0 + 1)) }
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: format.settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        try file.write(from: PCM.buffer(from: AudioSamples(channels: channels), format: format))
+        file.close()
+        // The test means nothing if the source has no layout of its own.
+        let tag = try AVAudioFile(forReading: url).processingFormat.channelLayout?.layoutTag
+        guard tag == layout.layoutTag else { throw CocoaError(.fileWriteUnknown) }
+    }
+
     /// Unsupported AAC encoder formats are reported as `unsupportedAudioFormat` before staging files,
     /// distinct from I/O errors such as an unwritable directory (`backendFailure`).
     @Test func encoderFormatRefusalIsDistinctFromIOFailure() async throws {
