@@ -294,7 +294,7 @@ import Testing
         #expect(audio.buffer.frameLength == 0)
     }
 
-    @Test func unsupportedSoundIsAnError() async throws {
+    @Test(.timeLimit(.minutes(5))) func unsupportedSoundIsAnError() async throws {
         let isolator = SoundIsolator(model: StandInModel(), isolating: .init(rawValue: "music"))
         await #expect {
             _ = try await isolator.isolate(try TestAudio.buffer([input]))
@@ -327,38 +327,19 @@ import Testing
         #expect(iteratorCreations.withLock { $0 } == 0)
         #expect(sourceReads.withLock { $0 } == 0)
 
-        // An idle stream rejects the sound immediately instead of waiting for input (bounded to fail promptly).
+        // An idle stream rejects the sound instead of waiting for input.
+        // A read of the source ends it, so a stream that asks for input fails the test and does not wait.
         let (idleStream, continuation) = AsyncStream<AudioInput>.makeStream()
         defer { continuation.finish() }
         let idleReads = Mutex(0)
-        let countedIdle = CountedSource(base: idleStream) { idleReads.withLock { $0 += 1 } }
-        enum IdleOutcome {
-            case timedOut
-            case rejected(SoundIsolationError.Kind)
-            case unexpected(String)
+        let countedIdle = CountedSource(base: idleStream) {
+            idleReads.withLock { $0 += 1 }
+            continuation.finish()
         }
-        let outcome = await withTaskGroup(of: IdleOutcome.self) { group in
-            group.addTask {
-                do {
-                    _ = try await TestAudio.collect(isolator.streamIsolation(of: countedIdle))
-                    return .unexpected("stream succeeded")
-                } catch let error as SoundIsolationError {
-                    return .rejected(error.kind)
-                } catch {
-                    return .unexpected("\(error)")
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(2))
-                return .timedOut
-            }
-            let first = await group.next() ?? .timedOut
-            group.cancelAll()
-            return first
-        }
-        guard case .rejected(.unsupportedSound) = outcome else {
-            Issue.record("Expected prompt unsupportedSound rejection on idle stream; got \(outcome).")
-            return
+        await #expect {
+            _ = try await TestAudio.collect(isolator.streamIsolation(of: countedIdle))
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .unsupportedSound
         }
         #expect(idleReads.withLock { $0 } == 0)
 
