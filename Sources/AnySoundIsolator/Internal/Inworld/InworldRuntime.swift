@@ -345,10 +345,25 @@
 
         /// Returns the isolated voice of mono samples at ``sampleRate``, with the same length.
         ///
+        /// MLX stops the process for an error outside an error scope,
+        /// so the network, the evaluation, and the read of the result all run in one.
+        ///
         /// - Parameter samples: One window, or a whole clip that is shorter than a window.
-        func render(_ samples: [Float]) -> [Float] {
-            Device.withDefaultDevice(.gpu) {
-                forward(MLXArray(samples, [1, samples.count])).asArray(Float.self)
+        /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/backendFailure``
+        ///   when MLX reports an error.
+        func render(_ samples: [Float]) throws -> [Float] {
+            do {
+                return try Device.withDefaultDevice(.gpu) {
+                    try withError { error in
+                        let voice = forward(MLXArray(samples, [1, samples.count]))
+                        // The array of a failed operation cannot be evaluated or read.
+                        try error.check()
+                        try checkedEval(voice)
+                        return voice.asArray(Float.self)
+                    }
+                }
+            } catch {
+                throw isolationError(error)
             }
         }
 
