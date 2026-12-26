@@ -94,10 +94,25 @@ If the second move fails, the new background stays in place.
 To play or display results in order, call `streamIsolation(contentsOf:)`.
 
 ```swift
+let (played, continuation) = AsyncStream<Void>.makeStream()
+var queuedCount = 0
+
 for try await audio in isolator.streamIsolation(contentsOf: recording) {
-    await player.scheduleBuffer(audio.buffer)
+    // Keep at most eight buffers in the player's queue.
+    if queuedCount == 8 {
+        for await _ in played { break }
+    } else {
+        queuedCount += 1
+    }
+    player.scheduleBuffer(audio.buffer) { continuation.yield() }
 }
 ```
+
+Start the player before the loop, because the loop waits for it when the queue is full.
+Do not wait for each buffer with `await player.scheduleBuffer(audio.buffer)`:
+that call returns after the player has consumed the buffer,
+so the next buffer comes too late and leaves a gap of silence.
+The compiler can suggest that form for these calls. Ignore the warning here.
 
 Each `IsolatedAudio` contains the isolated `buffer`,
 the corresponding `source` frames, and their `framePosition` on the input timeline.
@@ -116,9 +131,12 @@ engine.inputNode.installTap(onBus: 0, bufferSize: 4_096, format: nil) { @Sendabl
 try engine.start()
 
 for try await audio in isolator.streamIsolation(of: buffers) {
-    await player.scheduleBuffer(audio.buffer)
+    player.scheduleBuffer(audio.buffer, completionHandler: nil)
 }
 ```
+
+The form of `scheduleBuffer` with a completion handler adds the buffer to the player's queue and returns.
+The form with `await` would leave gaps, and playback would fall behind the input.
 
 Mark the tap's closure `@Sendable`.
 The audio system can call it off the main thread,
