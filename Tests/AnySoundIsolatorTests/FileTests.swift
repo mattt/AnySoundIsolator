@@ -528,6 +528,63 @@ import Testing
         #expect(try await TestAudio.read(bgTarget)[0].count == input[0].count)
     }
 
+    /// The close of a file reports no error, so the isolator checks each closed file before it replaces anything.
+    /// The test puts back the bytes from before the close, as a full disk leaves them.
+    /// An M4A file gets its index at the close, and a CAF file its length, so neither is then complete.
+    @Test(arguments: ["isolated", "background"])
+    func fileThatCloseLeavesIncompleteDoesNotReplaceTheDestination(incomplete: String) async throws {
+        let (directory, source, text) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The types differ, so the extension finds the temporary file.
+        let isIsolated = incomplete == "isolated"
+        let voice = directory.appending(path: isIsolated ? "voice.m4a" : "voice.wav")
+        let background = directory.appending(path: isIsolated ? "background.wav" : "background.m4a")
+        try text.write(to: voice)
+        try text.write(to: background)
+
+        let beforeClose = Mutex<(url: URL, data: Data)?>(nil)
+        await #expect {
+            try await SoundIsolator(model: StandInModel()).isolate(
+                contentsOf: source,
+                to: voice,
+                background: background,
+                afterWrite: {
+                    let names = (try? Self.names(in: directory)) ?? []
+                    guard let name = names.first(where: { $0.hasPrefix(".") && $0.hasSuffix(".m4a") }) else { return }
+                    let url = directory.appending(path: name)
+                    guard let data = try? Data(contentsOf: url) else { return }
+                    beforeClose.withLock { $0 = (url, data) }
+                },
+                afterClose: {
+                    guard let (url, data) = beforeClose.withLock({ $0 }) else { return }
+                    try? data.write(to: url)
+                }
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .backendFailure
+        }
+        #expect(beforeClose.withLock { $0 } != nil)
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Data(contentsOf: background) == text)
+        #expect(
+            try Self.names(in: directory)
+                == [background.lastPathComponent, "source.wav", voice.lastPathComponent]
+        )
+    }
+
+    /// The check of a closed file accepts each type at lengths around the AAC packet of 1,024 frames.
+    @Test(arguments: ["wav", "caf", "m4a"], [0, 1, 1_023, 1_024, 1_025, 47_700])
+    func shortOutputHasTheInputLength(type: String, count: Int) async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let voice = directory.appending(path: "voice.\(type)")
+        try TestAudio.write([Array(TestAudio.voice(seconds: 1).prefix(count))], to: source)
+
+        try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: voice)
+        #expect(try AVAudioFile(forReading: voice).length == AVAudioFramePosition(count))
+    }
+
     /// Unsupported AAC encoder formats are reported as `unsupportedAudioFormat` before staging files,
     /// distinct from I/O errors such as an unwritable directory (`backendFailure`).
     @Test func encoderFormatRefusalIsDistinctFromIOFailure() async throws {

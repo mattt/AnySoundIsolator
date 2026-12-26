@@ -547,6 +547,27 @@ struct StagedAudioFile {
         file.close()
     }
 
+    /// Checks that the closed file opens and holds every frame that was written.
+    ///
+    /// `AVAudioFile.close()` reports no error, and a full disk can stop it.
+    /// An M4A file gets its index at the close, so the file is then unreadable.
+    func verify(frameCount: AVAudioFramePosition) throws {
+        let length: AVAudioFramePosition
+        do {
+            let closed = try AVAudioFile(forReading: temporary)
+            length = closed.length
+            closed.close()
+        } catch {
+            throw SoundIsolationError.backendFailure(underlying: error)
+        }
+        guard length == frameCount else {
+            throw SoundIsolationError(
+                kind: .backendFailure,
+                message: "\(destination.lastPathComponent) has \(length) of \(frameCount) frames after it was closed."
+            )
+        }
+    }
+
     /// Moves the closed file to its destination, which replaces a file that is there.
     func replaceDestination() throws {
         guard rename(temporary.path, destination.path) == 0 else {
