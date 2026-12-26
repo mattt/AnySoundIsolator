@@ -421,6 +421,67 @@
             }
         }
 
+        /// A verified file is available and usable while an installation of the same checkpoint runs,
+        /// and another installation then returns at once.
+        ///
+        /// The test holds the first installation open with the blob's lock,
+        /// and in the meantime another writer adds the file and the store verifies it.
+        /// The time limit ends the test if the second installation waits for the first.
+        @Test(.timeLimit(.minutes(2))) func verifiedFileIsUsableDuringAnInstallation() async throws {
+            try await withTemporaryDirectory { root in
+                let checkpoint = InworldFixture.checkpoint(for: data)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let store = server.makeStore(root: root)
+                let model = InworldSoundIsolationModel(checkpoint: checkpoint, store: store)
+                let blob = store.blobURL(for: checkpoint)
+                let snapshot = store.fileURL(for: checkpoint)
+
+                let lockFD = try #require(InworldAssetStore.tryAcquireCacheLock(for: blob, in: store.cache))
+                var isLocked = true
+                defer {
+                    if isLocked {
+                        flock(lockFD, LOCK_UN)
+                        close(lockFD)
+                    }
+                }
+                let installation = Task { try await store.install(checkpoint) }
+                defer { installation.cancel() }
+                try await waitUntil("the installation asks for the file", limit: .seconds(90)) {
+                    server.requests.contains { $0.method == "HEAD" }
+                }
+                #expect(model.availability == .unavailable(.assetsInstalling))
+
+                for file in [blob, snapshot] {
+                    try FileManager.default.createDirectory(
+                        at: file.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                }
+                try data.write(to: blob)
+                try FileManager.default.createSymbolicLink(at: snapshot, withDestinationURL: blob)
+                try await store.verifyAndRecord(checkpoint)
+                #expect(store.isInstalling(checkpoint))
+                #expect(model.availability == .available)
+                // The bytes are not a checkpoint, so the error shows that the model read the file.
+                let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                await #expect {
+                    _ = try await model.makeExecutor(for: request)
+                } throws: { error in
+                    (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
+                }
+                try await store.install(checkpoint)
+                #expect(store.isInstalling(checkpoint))
+                #expect(store.progress(for: checkpoint).completedUnitCount == checkpoint.size)
+
+                flock(lockFD, LOCK_UN)
+                close(lockFD)
+                isLocked = false
+                try await installation.value
+                #expect(model.availability == .available)
+                #expect(server.downloadCount(of: checkpoint.path) == 0)
+            }
+        }
+
         /// While another writer holds the blob lock, an installation that finds a corrupt file
         /// throws and changes nothing, and it sends no request. After the writer releases the lock,
         /// one installation repairs the cache.
