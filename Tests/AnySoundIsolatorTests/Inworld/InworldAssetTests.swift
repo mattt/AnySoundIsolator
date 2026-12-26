@@ -450,8 +450,7 @@
                 #expect(!FileManager.default.fileExists(atPath: blob.path))
                 let installation = Task { try await store.install(checkpoint) }
                 // The request for the file's metadata comes before the wait for the lock.
-                // In a full test run, the installation's task can wait tens of seconds for a thread.
-                try await waitUntil("the installation asks for the file", limit: .seconds(90)) {
+                try await waitUntil("the installation asks for the file") {
                     server.requests.contains { $0.method == "HEAD" }
                 }
                 #expect(!Self.hasEntry(at: snapshot))
@@ -695,7 +694,8 @@
 
                         let timedOut = Mutex(false)
                         let watchdog = Task {
-                            try? await Task.sleep(for: .seconds(5))
+                            // The child has a process to start and a test bundle to load, also on a busy machine.
+                            try? await Task.sleep(for: .seconds(60))
                             if process.isRunning {
                                 timedOut.withLock { $0 = true }
                                 kill(process.processIdentifier, SIGKILL)
