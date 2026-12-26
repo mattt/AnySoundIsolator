@@ -296,7 +296,7 @@ enum AudioFile {
     /// and returns the location that the output replaces.
     ///
     /// The location has its symbolic links resolved,
-    /// so output through a link replaces the file that the link names and keeps the link.
+    /// so output through a link replaces or creates the file that the link names and keeps the link.
     /// The link and its resolved target must have the same extension, ignoring case,
     /// so the requested output format is preserved.
     static func destination(_ url: URL) throws -> URL {
@@ -306,7 +306,7 @@ enum AudioFile {
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
-        let location = url.resolvingSymlinksInPath().standardizedFileURL
+        let location = try resolvingLinks(url)
         guard location.pathExtension.lowercased() == requestedExtension else {
             throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) is a link to \(location.lastPathComponent), which has another extension."
@@ -319,6 +319,27 @@ enum AudioFile {
             )
         }
         return location
+    }
+
+    /// Resolves the symbolic links of a location, whether or not the file at the end exists.
+    ///
+    /// `resolvingSymlinksInPath()` leaves a path as it is when its last file does not exist,
+    /// so this method uses it for the directory and follows the last component itself.
+    /// The path is not standardized first, because that removes a `..` as text,
+    /// and after a link to a directory the result can name another file.
+    private static func resolvingLinks(_ url: URL) throws -> URL {
+        var location = url
+        // The system follows 32 links, and the last pass finds the file at the end.
+        for _ in 0 ... MAXSYMLINKS {
+            let directory = location.deletingLastPathComponent().resolvingSymlinksInPath()
+            location = directory.appending(path: location.lastPathComponent)
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) else {
+                return location
+            }
+            // A relative target starts at the directory that holds the link.
+            location = target.hasPrefix("/") ? URL(filePath: target) : directory.appending(path: target)
+        }
+        throw SoundIsolationError.unsupportedOutput("\(url.lastPathComponent) is a link that leads to no file.")
     }
 
     /// Whether two locations name one file.
@@ -458,7 +479,27 @@ enum AudioFile {
             || code == kExtAudioFileError_MaxPacketSizeUnknown
     }
 
+    /// The bytes of a format's `AudioChannelLayout`, with its channel descriptions,
+    /// or `nil` for mono, for stereo, and for a layout that names no speakers.
+    private static func layoutData(of format: AVAudioFormat) -> Data? {
+        guard format.channelCount > 2, let layout = format.channelLayout else { return nil }
+        // The high half of a tag names the layout, and the low half is the number of channels.
+        let name = layout.layoutTag & 0xFFFF_0000
+        guard name != kAudioChannelLayoutTag_DiscreteInOrder, name != kAudioChannelLayoutTag_Unknown else {
+            return nil
+        }
+        // `AudioChannelLayout.sizeInBytes(maximumDescriptions:)` stops the program for a layout without descriptions.
+        let descriptions = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) ?? 0
+        let count = Int(layout.layout.pointee.mNumberChannelDescriptions)
+        let size = descriptions + count * MemoryLayout<AudioChannelDescription>.stride
+        return Data(bytes: layout.layout, count: size)
+    }
+
     /// Creates a file whose type comes from the path extension of its location.
+    ///
+    /// A file with three or more channels has the speaker layout of `format`.
+    /// A CAF file holds every layout. A WAV file holds those whose channels are in the order of its channel mask,
+    /// and `AVAudioFile` writes another layout there as discrete channels.
     ///
     /// WAV and CAF files hold Float32 samples, so they hold the isolator's output exactly.
     /// An M4A file holds AAC, which is smaller and not exact.
@@ -467,6 +508,7 @@ enum AudioFile {
             AVSampleRateKey: format.sampleRate,
             AVNumberOfChannelsKey: Int(format.channelCount),
         ]
+        if let layout = layoutData(of: format) { settings[AVChannelLayoutKey] = layout }
         switch url.pathExtension.lowercased() {
         case "wav", "caf":
             settings[AVFormatIDKey] = kAudioFormatLinearPCM
@@ -510,14 +552,14 @@ struct StagedAudioFile {
     ///
     /// It is in the destination's directory, so the move stays on one volume and is atomic.
     /// It keeps the destination's extension, which selects the file type.
+    /// The rest of its name is not the destination's, which can already be as long as the volume allows.
     let temporary: URL
     private let file: AVAudioFile
 
     init(destination: URL, format: AVAudioFormat) throws {
         self.destination = destination
-        let name = ".\(destination.deletingPathExtension().lastPathComponent).\(UUID().uuidString)"
         self.temporary = destination.deletingLastPathComponent()
-            .appending(path: name)
+            .appending(path: ".AnySoundIsolator.\(UUID().uuidString)")
             .appendingPathExtension(destination.pathExtension)
         do {
             self.file = try AudioFile.create(temporary, format: format)
@@ -545,6 +587,27 @@ struct StagedAudioFile {
     /// can leave the file open with its header unwritten.
     func close() {
         file.close()
+    }
+
+    /// Checks that the closed file opens and holds every frame that was written.
+    ///
+    /// `AVAudioFile.close()` reports no error, and a full disk can stop it.
+    /// An M4A file gets its index at the close, so the file is then unreadable.
+    func verify(frameCount: AVAudioFramePosition) throws {
+        let length: AVAudioFramePosition
+        do {
+            let closed = try AVAudioFile(forReading: temporary)
+            length = closed.length
+            closed.close()
+        } catch {
+            throw SoundIsolationError.backendFailure(underlying: error)
+        }
+        guard length == frameCount else {
+            throw SoundIsolationError(
+                kind: .backendFailure,
+                message: "\(destination.lastPathComponent) has \(length) of \(frameCount) frames after it was closed."
+            )
+        }
     }
 
     /// Moves the closed file to its destination, which replaces a file that is there.
