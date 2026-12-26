@@ -652,6 +652,125 @@ import Testing
         guard tag == layout.layoutTag else { throw CocoaError(.fileWriteUnknown) }
     }
 
+    /// A link to a file that does not exist yet stays, and the output goes to the file that it names.
+    /// The links here have relative targets, one goes through another link, and one is in a linked directory.
+    @Test func brokenLinkDestinationCreatesItsTarget() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = FileManager.default
+        let nested = directory.appending(path: "a/b", directoryHint: .isDirectory)
+        try files.createDirectory(at: nested, withIntermediateDirectories: true)
+        let linkedDirectory = directory.appending(path: "linked")
+        try files.createSymbolicLink(atPath: linkedDirectory.path, withDestinationPath: "a/b")
+        let voice = directory.appending(path: "voice.wav")
+        try files.createSymbolicLink(atPath: voice.path, withDestinationPath: "second.wav")
+        let second = directory.appending(path: "second.wav")
+        try files.createSymbolicLink(atPath: second.path, withDestinationPath: "real.wav")
+        // From `a/b`, the target is in `a`. From the path of the link to the directory, it would be elsewhere.
+        let background = linkedDirectory.appending(path: "background.wav")
+        try files.createSymbolicLink(atPath: background.path, withDestinationPath: "../real.wav")
+
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: voice, background: background)
+        #expect(try files.destinationOfSymbolicLink(atPath: voice.path) == "second.wav")
+        #expect(try files.destinationOfSymbolicLink(atPath: second.path) == "real.wav")
+        #expect(try files.destinationOfSymbolicLink(atPath: background.path) == "../real.wav")
+        let input = try await TestAudio.read(source)
+        #expect(
+            try await TestAudio.read(directory.appending(path: "real.wav"))
+                == input.map { channel in channel.map { $0 * 0.5 } }
+        )
+        #expect(try await TestAudio.read(directory.appending(path: "a/real.wav"))[0].count == input[0].count)
+    }
+
+    /// A `..` after a link to a directory is the parent of the directory that the link names,
+    /// in the target of a link and in the destination itself. A file with the same name beside the link stays.
+    @Test(arguments: ["out.wav", "sub/../x.wav"])
+    func parentOfALinkedDirectoryIsResolved(name: String) async throws {
+        let (directory, source, text) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = FileManager.default
+        try files.createDirectory(at: directory.appending(path: "other/deep"), withIntermediateDirectories: true)
+        try files.createSymbolicLink(
+            atPath: directory.appending(path: "sub").path,
+            withDestinationPath: "other/deep"
+        )
+        try files.createSymbolicLink(
+            atPath: directory.appending(path: "out.wav").path,
+            withDestinationPath: "sub/../x.wav"
+        )
+        let unrelated = directory.appending(path: "x.wav")
+        try text.write(to: unrelated)
+
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: directory.appending(path: name))
+        #expect(try Data(contentsOf: unrelated) == text)
+        let input = try await TestAudio.read(source)
+        #expect(
+            try await TestAudio.read(directory.appending(path: "other/x.wav"))
+                == input.map { channel in channel.map { $0 * 0.5 } }
+        )
+    }
+
+    /// A chain can have 32 links, as many as macOS follows.
+    @Test(arguments: [32, 33])
+    func linkChainHasTheLimitOfTheSystem(count: Int) async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for index in 1 ... count {
+            try FileManager.default.createSymbolicLink(
+                atPath: directory.appending(path: "\(index).wav").path,
+                withDestinationPath: "\(index - 1).wav"
+            )
+        }
+        let isolator = SoundIsolator(model: StandInModel())
+        let last = directory.appending(path: "\(count).wav")
+        if count == 32 {
+            try await isolator.isolate(contentsOf: source, to: last)
+        } else {
+            await #expect {
+                try await isolator.isolate(contentsOf: source, to: last)
+            } throws: {
+                Self.isUnsupportedOutput($0)
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: directory.appending(path: "0.wav").path) == (count == 32))
+    }
+
+    /// The checks of a destination apply to the target of a broken link,
+    /// and links that name each other are refused.
+    @Test func brokenLinkDestinationIsChecked() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func link(_ name: String, to target: String) throws -> URL {
+            let url = directory.appending(path: name)
+            try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+            return url
+        }
+        let otherType = try link("other-type.wav", to: "clip.m4a")
+        let loop = try link("loop.wav", to: "pool.wav")
+        _ = try link("pool.wav", to: "loop.wav")
+        let real = try link("link.wav", to: "real.wav")
+        let before = try Self.names(in: directory)
+
+        let isolator = SoundIsolator(model: StandInModel())
+        for destination in [otherType, loop] {
+            await #expect {
+                try await isolator.isolate(contentsOf: source, to: destination)
+            } throws: {
+                Self.isUnsupportedOutput($0)
+            }
+        }
+        // The link and its target are one file.
+        await #expect {
+            try await isolator
+                .isolate(contentsOf: source, to: real, background: directory.appending(path: "real.wav"))
+        } throws: {
+            Self.isUnsupportedOutput($0)
+        }
+        #expect(try Self.names(in: directory) == before)
+    }
+
     /// Unsupported AAC encoder formats are reported as `unsupportedAudioFormat` before staging files,
     /// distinct from I/O errors such as an unwritable directory (`backendFailure`).
     @Test func encoderFormatRefusalIsDistinctFromIOFailure() async throws {

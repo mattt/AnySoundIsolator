@@ -296,7 +296,7 @@ enum AudioFile {
     /// and returns the location that the output replaces.
     ///
     /// The location has its symbolic links resolved,
-    /// so output through a link replaces the file that the link names and keeps the link.
+    /// so output through a link replaces or creates the file that the link names and keeps the link.
     /// The link and its resolved target must have the same extension, ignoring case,
     /// so the requested output format is preserved.
     static func destination(_ url: URL) throws -> URL {
@@ -306,7 +306,7 @@ enum AudioFile {
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
-        let location = url.resolvingSymlinksInPath().standardizedFileURL
+        let location = try resolvingLinks(url)
         guard location.pathExtension.lowercased() == requestedExtension else {
             throw SoundIsolationError.unsupportedOutput(
                 "\(url.lastPathComponent) is a link to \(location.lastPathComponent), which has another extension."
@@ -319,6 +319,27 @@ enum AudioFile {
             )
         }
         return location
+    }
+
+    /// Resolves the symbolic links of a location, whether or not the file at the end exists.
+    ///
+    /// `resolvingSymlinksInPath()` leaves a path as it is when its last file does not exist,
+    /// so this method uses it for the directory and follows the last component itself.
+    /// The path is not standardized first, because that removes a `..` as text,
+    /// and after a link to a directory the result can name another file.
+    private static func resolvingLinks(_ url: URL) throws -> URL {
+        var location = url
+        // The system follows 32 links, and the last pass finds the file at the end.
+        for _ in 0 ... MAXSYMLINKS {
+            let directory = location.deletingLastPathComponent().resolvingSymlinksInPath()
+            location = directory.appending(path: location.lastPathComponent)
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) else {
+                return location
+            }
+            // A relative target starts at the directory that holds the link.
+            location = target.hasPrefix("/") ? URL(filePath: target) : directory.appending(path: target)
+        }
+        throw SoundIsolationError.unsupportedOutput("\(url.lastPathComponent) is a link that leads to no file.")
     }
 
     /// Whether two locations name one file.
