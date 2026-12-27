@@ -528,6 +528,261 @@ import Testing
         #expect(try await TestAudio.read(bgTarget)[0].count == input[0].count)
     }
 
+    /// The close of a file reports no error, so the isolator checks each closed file before it replaces anything.
+    /// The test puts back the bytes from before the close, as a full disk leaves them.
+    /// An M4A file gets its index at the close, and a CAF file its length, so neither is then complete.
+    @Test(arguments: ["isolated", "background"])
+    func fileThatCloseLeavesIncompleteDoesNotReplaceTheDestination(incomplete: String) async throws {
+        let (directory, source, text) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The types differ, so the extension finds the temporary file.
+        let isIsolated = incomplete == "isolated"
+        let voice = directory.appending(path: isIsolated ? "voice.m4a" : "voice.wav")
+        let background = directory.appending(path: isIsolated ? "background.wav" : "background.m4a")
+        try text.write(to: voice)
+        try text.write(to: background)
+
+        let beforeClose = Mutex<(url: URL, data: Data)?>(nil)
+        await #expect {
+            try await SoundIsolator(model: StandInModel()).isolate(
+                contentsOf: source,
+                to: voice,
+                background: background,
+                afterWrite: {
+                    let names = (try? Self.names(in: directory)) ?? []
+                    guard let name = names.first(where: { $0.hasPrefix(".") && $0.hasSuffix(".m4a") }) else { return }
+                    let url = directory.appending(path: name)
+                    guard let data = try? Data(contentsOf: url) else { return }
+                    beforeClose.withLock { $0 = (url, data) }
+                },
+                afterClose: {
+                    guard let (url, data) = beforeClose.withLock({ $0 }) else { return }
+                    try? data.write(to: url)
+                }
+            )
+        } throws: { error in
+            (error as? SoundIsolationError)?.kind == .backendFailure
+        }
+        #expect(beforeClose.withLock { $0 } != nil)
+        #expect(try Data(contentsOf: voice) == text)
+        #expect(try Data(contentsOf: background) == text)
+        #expect(
+            try Self.names(in: directory)
+                == [background.lastPathComponent, "source.wav", voice.lastPathComponent]
+        )
+    }
+
+    /// The check of a closed file accepts each type at lengths around the AAC packet of 1,024 frames.
+    @Test(arguments: ["wav", "caf", "m4a"], [0, 1, 1_023, 1_024, 1_025, 47_700])
+    func shortOutputHasTheInputLength(type: String, count: Int) async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.wav")
+        let voice = directory.appending(path: "voice.\(type)")
+        try TestAudio.write([Array(TestAudio.voice(seconds: 1).prefix(count))], to: source)
+
+        try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: voice)
+        #expect(try AVAudioFile(forReading: voice).length == AVAudioFramePosition(count))
+    }
+
+    /// Output with three or more channels has the source's speaker layout,
+    /// so that a player puts the center and the surround channels where the source has them.
+    @Test(arguments: ["wav", "caf"], [kAudioChannelLayoutTag_MPEG_5_1_A, kAudioChannelLayoutTag_MPEG_3_0_A])
+    func outputKeepsTheChannelLayout(type: String, tag: AudioChannelLayoutTag) async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.caf")
+        let voice = directory.appending(path: "voice.\(type)")
+        let background = directory.appending(path: "background.\(type)")
+        let layout = try #require(AVAudioChannelLayout(layoutTag: tag))
+        try Self.write(layout: layout, to: source)
+
+        try await SoundIsolator(model: StandInModel()).isolate(
+            contentsOf: source,
+            to: voice,
+            background: background,
+            options: IsolationOptions(channelPolicy: .perChannel)
+        )
+        for output in [voice, background] {
+            #expect(try AVAudioFile(forReading: output).processingFormat.channelLayout?.layoutTag == tag)
+        }
+        let input = try await TestAudio.read(source)
+        #expect(try await TestAudio.read(voice) == input.map { channel in channel.map { $0 * 0.5 } })
+    }
+
+    /// A layout that describes each channel, instead of a tag, keeps its descriptions.
+    @Test func outputKeepsChannelDescriptions() async throws {
+        let directory = try TestAudio.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appending(path: "source.caf")
+        let voice = directory.appending(path: "voice.caf")
+        let labels = [kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_LFEScreen]
+        let list = AudioChannelLayout.allocate(maximumDescriptions: labels.count)
+        defer { free(list.unsafeMutablePointer) }
+        list.unsafeMutablePointer.pointee.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions
+        for (index, label) in labels.enumerated() { list[index].mChannelLabel = label }
+        let layout = AVAudioChannelLayout(layout: list.unsafePointer)
+        try Self.write(layout: layout, to: source)
+
+        try await SoundIsolator(model: StandInModel()).isolate(contentsOf: source, to: voice)
+        let input = try #require(try AVAudioFile(forReading: source).processingFormat.channelLayout)
+        #expect(input.layoutTag == kAudioChannelLayoutTag_UseChannelDescriptions)
+        #expect(try AVAudioFile(forReading: voice).processingFormat.channelLayout == input)
+    }
+
+    /// Writes a short CAF file with a channel layout, without the package's own writer.
+    private static func write(layout: AVAudioChannelLayout, to url: URL) throws {
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            interleaved: false,
+            channelLayout: layout
+        )
+        let channels = (0 ..< Int(format.channelCount)).map { TestAudio.voice(seconds: 0.1, seed: UInt64($0 + 1)) }
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: format.settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        try file.write(from: PCM.buffer(from: AudioSamples(channels: channels), format: format))
+        file.close()
+        // The test means nothing if the source has no layout of its own.
+        let tag = try AVAudioFile(forReading: url).processingFormat.channelLayout?.layoutTag
+        guard tag == layout.layoutTag else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    /// A link to a file that does not exist yet stays, and the output goes to the file that it names.
+    /// The links here have relative targets, one goes through another link, and one is in a linked directory.
+    @Test func brokenLinkDestinationCreatesItsTarget() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = FileManager.default
+        let nested = directory.appending(path: "a/b", directoryHint: .isDirectory)
+        try files.createDirectory(at: nested, withIntermediateDirectories: true)
+        let linkedDirectory = directory.appending(path: "linked")
+        try files.createSymbolicLink(atPath: linkedDirectory.path, withDestinationPath: "a/b")
+        let voice = directory.appending(path: "voice.wav")
+        try files.createSymbolicLink(atPath: voice.path, withDestinationPath: "second.wav")
+        let second = directory.appending(path: "second.wav")
+        try files.createSymbolicLink(atPath: second.path, withDestinationPath: "real.wav")
+        // From `a/b`, the target is in `a`. From the path of the link to the directory, it would be elsewhere.
+        let background = linkedDirectory.appending(path: "background.wav")
+        try files.createSymbolicLink(atPath: background.path, withDestinationPath: "../real.wav")
+
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: voice, background: background)
+        #expect(try files.destinationOfSymbolicLink(atPath: voice.path) == "second.wav")
+        #expect(try files.destinationOfSymbolicLink(atPath: second.path) == "real.wav")
+        #expect(try files.destinationOfSymbolicLink(atPath: background.path) == "../real.wav")
+        let input = try await TestAudio.read(source)
+        #expect(
+            try await TestAudio.read(directory.appending(path: "real.wav"))
+                == input.map { channel in channel.map { $0 * 0.5 } }
+        )
+        #expect(try await TestAudio.read(directory.appending(path: "a/real.wav"))[0].count == input[0].count)
+    }
+
+    /// A `..` after a link to a directory is the parent of the directory that the link names,
+    /// in the target of a link and in the destination itself. A file with the same name beside the link stays.
+    @Test(arguments: ["out.wav", "sub/../x.wav"])
+    func parentOfALinkedDirectoryIsResolved(name: String) async throws {
+        let (directory, source, text) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = FileManager.default
+        try files.createDirectory(at: directory.appending(path: "other/deep"), withIntermediateDirectories: true)
+        try files.createSymbolicLink(
+            atPath: directory.appending(path: "sub").path,
+            withDestinationPath: "other/deep"
+        )
+        try files.createSymbolicLink(
+            atPath: directory.appending(path: "out.wav").path,
+            withDestinationPath: "sub/../x.wav"
+        )
+        let unrelated = directory.appending(path: "x.wav")
+        try text.write(to: unrelated)
+
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: directory.appending(path: name))
+        #expect(try Data(contentsOf: unrelated) == text)
+        let input = try await TestAudio.read(source)
+        #expect(
+            try await TestAudio.read(directory.appending(path: "other/x.wav"))
+                == input.map { channel in channel.map { $0 * 0.5 } }
+        )
+    }
+
+    /// A chain can have 32 links, as many as macOS follows.
+    @Test(arguments: [32, 33])
+    func linkChainHasTheLimitOfTheSystem(count: Int) async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for index in 1 ... count {
+            try FileManager.default.createSymbolicLink(
+                atPath: directory.appending(path: "\(index).wav").path,
+                withDestinationPath: "\(index - 1).wav"
+            )
+        }
+        let isolator = SoundIsolator(model: StandInModel())
+        let last = directory.appending(path: "\(count).wav")
+        if count == 32 {
+            try await isolator.isolate(contentsOf: source, to: last)
+        } else {
+            await #expect {
+                try await isolator.isolate(contentsOf: source, to: last)
+            } throws: {
+                Self.isUnsupportedOutput($0)
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: directory.appending(path: "0.wav").path) == (count == 32))
+    }
+
+    /// The checks of a destination apply to the target of a broken link,
+    /// and links that name each other are refused.
+    @Test func brokenLinkDestinationIsChecked() async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func link(_ name: String, to target: String) throws -> URL {
+            let url = directory.appending(path: name)
+            try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+            return url
+        }
+        let otherType = try link("other-type.wav", to: "clip.m4a")
+        let loop = try link("loop.wav", to: "pool.wav")
+        _ = try link("pool.wav", to: "loop.wav")
+        let real = try link("link.wav", to: "real.wav")
+        let before = try Self.names(in: directory)
+
+        let isolator = SoundIsolator(model: StandInModel())
+        for destination in [otherType, loop] {
+            await #expect {
+                try await isolator.isolate(contentsOf: source, to: destination)
+            } throws: {
+                Self.isUnsupportedOutput($0)
+            }
+        }
+        // The link and its target are one file.
+        await #expect {
+            try await isolator
+                .isolate(contentsOf: source, to: real, background: directory.appending(path: "real.wav"))
+        } throws: {
+            Self.isUnsupportedOutput($0)
+        }
+        #expect(try Self.names(in: directory) == before)
+    }
+
+    /// The temporary file's name does not depend on the destination's,
+    /// so every name that the volume accepts for the destination works.
+    @Test(arguments: [217, 218, 255])
+    func longDestinationNameIsAccepted(byteCount: Int) async throws {
+        let (directory, source, _) = try Self.workspace()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let name = String(repeating: "v", count: byteCount - 4) + ".wav"
+        try await SoundIsolator(model: StandInModel())
+            .isolate(contentsOf: source, to: directory.appending(path: name))
+        #expect(try Self.names(in: directory) == ["source.wav", name])
+    }
+
     /// Unsupported AAC encoder formats are reported as `unsupportedAudioFormat` before staging files,
     /// distinct from I/O errors such as an unwritable directory (`backendFailure`).
     @Test func encoderFormatRefusalIsDistinctFromIOFailure() async throws {

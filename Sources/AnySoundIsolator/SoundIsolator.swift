@@ -121,7 +121,8 @@ public struct SoundIsolator: Sendable {
     /// and preserves existing destinations.
     ///
     /// The isolator writes each output to a temporary file in the destination's directory.
-    /// When all the audio is written, it closes each temporary file, checks for cancellation one final time,
+    /// When all the audio is written, it closes each temporary file, checks that the file opens and is complete,
+    /// checks for cancellation one final time,
     /// and then moves each temporary file to its destination, replacing any existing file there.
     /// Once replacement starts after that final check, it runs to completion.
     /// If isolation fails or is cancelled before that,
@@ -168,7 +169,7 @@ public struct SoundIsolator: Sendable {
     ///   - afterHeaderValidation: Runs after the source's header is checked and before any file is created.
     ///   - afterStaging: Runs after every temporary file is created and before any audio is read.
     ///   - afterWrite: Runs after each piece of audio is written to the temporary files.
-    ///   - afterClose: Runs after the temporary files are closed and before the last cancellation check.
+    ///   - afterClose: Runs after the temporary files are closed and before they are checked.
     package func isolate(
         contentsOf source: URL,
         to destination: URL,
@@ -238,17 +239,20 @@ public struct SoundIsolator: Sendable {
                 options: options,
                 capabilitiesSnapshot: capabilities
             )
+            var writtenFrameCount: AVAudioFramePosition = 0
             for try await audio in stream {
                 try isolatedFile.write(audio.isolatedStorage)
                 try backgroundFile?.write(audio.background())
-                progress?.completedUnitCount =
-                    audio.framePosition + AVAudioFramePosition(audio.isolatedStorage.frameLength)
+                writtenFrameCount += AVAudioFramePosition(audio.isolatedStorage.frameLength)
+                progress?.completedUnitCount = writtenFrameCount
                 afterWrite?()
             }
             try Task.checkCancellation()
             // Close each file before its move, so that its header is written.
             for file in staged { file.close() }
             afterClose?()
+            // The close reports no error, so check each file before it replaces anything.
+            for file in staged { try file.verify(frameCount: writtenFrameCount) }
             // Final cancellation check immediately before replacing destinations.
             try Task.checkCancellation()
             // The background moves first, so a failure of either move leaves the destination as it was.
