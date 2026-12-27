@@ -290,9 +290,12 @@ public struct SoundIsolator: Sendable {
     /// // In the capture callback: input.yield(AudioInput(buffer: buffer))
     ///
     /// for try await audio in isolator.streamIsolation(of: buffers) {
-    ///     await player.scheduleBuffer(audio.buffer)
+    ///     player.scheduleBuffer(audio.buffer, completionHandler: nil)
     /// }
     /// ```
+    ///
+    /// Do not wait for the player with `await player.scheduleBuffer(audio.buffer)`.
+    /// That call returns after the player has consumed the buffer, which leaves a gap before the next one.
     ///
     /// - Parameters:
     ///   - audio: The input, in order.
