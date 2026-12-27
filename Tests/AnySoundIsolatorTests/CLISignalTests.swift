@@ -6,7 +6,11 @@
     @testable import AnySoundIsolator
 
     /// Subprocess tests of `silence`'s signal handling and cleanup.
-    @Suite(.enabled(if: SystemSoundIsolationModel().isAvailable), .timeLimit(.minutes(2)))
+    ///
+    /// The tests wait for events of the file system and of the process, not for a time.
+    /// On a busy machine, the command and the test's task can each wait tens of seconds for a thread.
+    /// The time limit of the suite cancels a wait that does not end.
+    @Suite(.enabled(if: SystemSoundIsolationModel().isAvailable), .timeLimit(.minutes(5)))
     struct CLISignalTests {
         private final class Marker: NSObject {}
 
@@ -23,11 +27,20 @@
             return names.filter { $0.hasPrefix(".") }.map { directory.appending(path: $0) }
         }
 
+        /// Starts the command.
+        ///
+        /// - Parameters:
+        ///   - arguments: The arguments of the command.
+        ///   - extraEnvironment: Environment variables to add.
+        ///   - directory: The directory whose changes `changes` reports.
+        /// - Returns: The process, its output, and two streams that end when the process ends.
+        ///   `changes` also has an element after each change of the directory.
         private static func startSilence(
             arguments: [String],
-            extraEnvironment: [String: String] = [:]
+            extraEnvironment: [String: String] = [:],
+            watching directory: URL
         ) throws -> (
-            process: Process, output: Pipe, errors: Pipe, exit: AsyncStream<Void>
+            process: Process, output: Pipe, errors: Pipe, changes: AsyncStream<Void>, exit: AsyncStream<Void>
         ) {
             let process = Process()
             process.executableURL = silenceExecutable
@@ -42,19 +55,50 @@
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = output
             process.standardError = errors
+            let (changes, change) = try changes(of: directory)
             let (exit, finish) = AsyncStream<Void>.makeStream()
-            process.terminationHandler = { _ in finish.finish() }
+            process.terminationHandler = { _ in
+                change.finish()
+                finish.finish()
+            }
             try process.run()
-            return (process, output, errors, exit)
+            return (process, output, errors, changes, exit)
         }
 
-        private static func waitForExit(of process: Process, _ exit: AsyncStream<Void>) async {
-            let watchdog = Task {
-                try? await Task.sleep(for: .seconds(30))
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            }
+        /// A stream with an element after each change of a file or a directory.
+        ///
+        /// The first element comes when the system watches the location,
+        /// so a consumer that checks its condition for each element misses no change.
+        private static func changes(
+            of url: URL
+        ) throws -> (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation) {
+            let descriptor = open(url.path, O_EVTONLY)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: descriptor,
+                eventMask: [.write, .extend],
+                queue: .global()
+            )
+            let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            source.setRegistrationHandler { continuation.yield() }
+            source.setEventHandler { continuation.yield() }
+            source.setCancelHandler { close(descriptor) }
+            continuation.onTermination = { _ in source.cancel() }
+            source.activate()
+            return (stream, continuation)
+        }
+
+        /// Waits until the command has created a file, and fails when the command ends first.
+        private static func waitForFile(_ file: URL, of process: Process, _ changes: AsyncStream<Void>) async throws {
+            for await _ in changes where FileManager.default.fileExists(atPath: file.path) { break }
+            try Task.checkCancellation()
+            try #require(process.isRunning)
+        }
+
+        private static func waitForExit(of process: Process, _ exit: AsyncStream<Void>) async throws {
             for await _ in exit {}
-            watchdog.cancel()
+            // The time limit ends the wait too, and a process that runs has no termination status.
+            try Task.checkCancellation()
         }
 
         #if DEBUG
@@ -67,21 +111,19 @@
                 let readyFile = directory.appending(path: "ready")
                 let enteredFile = directory.appending(path: "entered")
 
-                let (process, output, errors, exit) = try Self.startSilence(
+                let (process, output, errors, changes, exit) = try Self.startSilence(
                     arguments: ["status"],
                     extraEnvironment: [
                         "SILENCE_SIGNAL_READY_FILE": readyFile.path,
                         "SILENCE_COMMAND_ENTERED_FILE": enteredFile.path,
-                    ]
+                    ],
+                    watching: directory
                 )
                 defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 
-                try await waitUntil("signal handlers are registered", limit: .seconds(25)) {
-                    FileManager.default.fileExists(atPath: readyFile.path) || !process.isRunning
-                }
-                try #require(process.isRunning)
+                try await Self.waitForFile(readyFile, of: process, changes)
                 kill(process.processIdentifier, signal)
-                await Self.waitForExit(of: process, exit)
+                try await Self.waitForExit(of: process, exit)
 
                 #expect(process.terminationReason == .exit)
                 #expect(process.terminationStatus == 130)
@@ -123,9 +165,10 @@
                     atHold: { temporaryFiles in
                         #expect(temporaryFiles.count == 2)
                         // The audio file buffers its writes, so the size on disk can trail the write.
-                        try await waitUntil("a temporary file has audio data") {
-                            temporaryFiles.contains { Self.size(of: $0) > 4_096 }
-                        }
+                        let file = try #require(temporaryFiles.first)
+                        let (changes, _) = try Self.changes(of: file)
+                        for await _ in changes where Self.size(of: file) > 4_096 { break }
+                        try Task.checkCancellation()
                     }
                 )
             }
@@ -159,25 +202,22 @@
                 let channel = TestAudio.voice(seconds: 5, sampleRate: 48_000)
                 try TestAudio.write([channel, channel, channel, channel], to: source)
 
-                let (process, output, errors, exit) = try startSilence(
+                let (process, output, errors, changes, exit) = try startSilence(
                     arguments: [
                         "isolate", source.path, voice.path, "--background", background.path,
                         "--channel-policy", "perChannel",
                     ],
-                    extraEnvironment: [holdVariable: holdFile.path]
+                    extraEnvironment: [holdVariable: holdFile.path],
+                    watching: markers
                 )
                 defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 
-                // In a full test run, this task can wait tens of seconds for a thread.
                 // The command stays at the point for as long as the suite's time limit.
-                try await waitUntil("the command reaches \(holdVariable)", limit: .seconds(90)) {
-                    FileManager.default.fileExists(atPath: holdFile.path) || !process.isRunning
-                }
-                try #require(process.isRunning)
+                try await waitForFile(holdFile, of: process, changes)
                 try await atHold(temporaryFiles(in: directory))
                 try #require(process.isRunning)
                 kill(process.processIdentifier, signal)
-                await waitForExit(of: process, exit)
+                try await waitForExit(of: process, exit)
 
                 #expect(process.terminationReason == .exit)
                 #expect(process.terminationStatus == 130)
