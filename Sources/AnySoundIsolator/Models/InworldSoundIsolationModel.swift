@@ -365,7 +365,7 @@
                 var ready: [Float] = []
                 while let window = assembler.nextWindow() {
                     try Task.checkCancellation()
-                    let voice = await runtime.render(window)
+                    let voice = try await runtime.render(window)
                     try Task.checkCancellation()
                     ready += assembler.accept(voice)
                 }
@@ -386,7 +386,7 @@
             try Task.checkCancellation()
             var voice: [Float]?
             if let window = assembler.lastWindow() {
-                voice = await runtime.render(window)
+                voice = try await runtime.render(window)
                 try Task.checkCancellation()
             }
             await runtime.releaseBuffers()

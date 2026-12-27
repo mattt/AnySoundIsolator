@@ -128,7 +128,7 @@
                         let ramp = InworldWindowAssembler.linspace(1, 0, 1_200)
                         for i in 0 ..< 1_200 { w[3_600 + i] = ramp[i] }
                     }
-                    let voice = await runtime.render(Array(samples[start ..< start + 4_800]))
+                    let voice = try await runtime.render(Array(samples[start ..< start + 4_800]))
                     for i in 0 ..< 4_800 {
                         expected[start + i] += voice[i] * w[i]
                         weight[start + i] += w[i]
@@ -288,6 +288,40 @@
             blockNext.withLock { $0 = false }
             let tail = try await executor.finish().channels[0]
             #expect(tail.count == 4)
+        }
+
+        /// An MLX error during a render throws `backendFailure` instead of stopping the process.
+        /// The call leaves the executor as it was, so the same input works after the error.
+        @Test func mlxErrorDuringRenderThrowsAndPreservesState() async throws {
+            let fails = Mutex(true)
+            let runtime = await InworldRuntime(sampleRate: 48_000, chunk: 8, overlap: 2) { samples in
+                // No window has 1,000 samples, so MLX refuses the shape.
+                fails.withLock { $0 } ? samples.reshaped([1, 1_000]) : samples * 0.5
+            }
+            let executor = InworldSoundIsolationExecutor(runtime: runtime)
+            let isMLXFailure: (any Error) -> Bool = { error in
+                guard let error = error as? SoundIsolationError, error.kind == .backendFailure else { return false }
+                return error.underlyingError is MLXError
+            }
+
+            let piece = try AudioSamples(channels: [[1, 2, 3, 4, 5, 6, 7, 8]])
+            await #expect {
+                _ = try await executor.process(piece)
+            } throws: {
+                isMLXFailure($0)
+            }
+            fails.withLock { $0 = false }
+            #expect(try await executor.process(piece).channels[0] == [0.5, 1, 1.5, 2, 2.5, 3])
+
+            _ = try await executor.process(try AudioSamples(channels: [[9, 10]]))
+            fails.withLock { $0 = true }
+            await #expect {
+                _ = try await executor.finish()
+            } throws: {
+                isMLXFailure($0)
+            }
+            fails.withLock { $0 = false }
+            #expect(try await executor.finish().frameCount == 4)
         }
 
         /// A queued `process(_:)` or second `finish()` that runs after `finish()` is rejected with `invalidState`
@@ -878,8 +912,8 @@
                 threads.withLock { $0.append(Thread.current.name) }
                 return samples * 2
             }
-            #expect(await runtime.render([1, 2, 3, 4]) == [2, 4, 6, 8])
-            #expect(await Task.detached { await runtime.render([1, 2, 3, 4]) }.value == [2, 4, 6, 8])
+            #expect(try await runtime.render([1, 2, 3, 4]) == [2, 4, 6, 8])
+            #expect(try await Task.detached { try await runtime.render([1, 2, 3, 4]) }.value == [2, 4, 6, 8])
             #expect(threads.withLock { $0 } == [InworldDevice.threadName, InworldDevice.threadName])
         }
 
