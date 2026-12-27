@@ -258,9 +258,16 @@
             beforeDiscard: (@Sendable () -> Void)? = nil
         ) async throws -> URL {
             let installation = installation(for: checkpoint)
+            // A file that is installed needs no shared work, which would read as an installation in progress.
+            if status(of: checkpoint) == .installed {
+                try Task.checkCancellation()
+                installation.progress.completedUnitCount = checkpoint.size
+                return fileURL(for: checkpoint)
+            }
             return try await installation.work.value { [self] in
                 let file = fileURL(for: checkpoint)
                 let progress = installation.progress
+                // Another installation can finish between the check above and this work.
                 if status(of: checkpoint) == .installed {
                     progress.completedUnitCount = checkpoint.size
                     return file
