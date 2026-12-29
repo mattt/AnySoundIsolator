@@ -1058,6 +1058,62 @@
             #expect(customFile.capabilities.resamplesOtherSampleRates)
         }
 
+        @Test func version1_5IsTheReleasedFileAndVersion1StaysTheDefault() {
+            let model = InworldSoundIsolationModel(assets: .builtInV1_5, policy: .both)
+            #expect(model.policy == .both)
+            #expect(model.assetByteCount == 523_727_752)
+            #expect(model.checkpoint.repository == "inworld/voice-isolator-v1.5")
+            #expect(model.checkpoint.path == "denoiser.safetensors")
+            #expect(model.checkpoint.revision == "050a26bd6e837e264cdb59c79eeb1c588beea74b")
+            #expect(model.checkpoint.sha256 == "1cd585365e4a1666c8ea6b016eaabf083bba4bf580ba97ef1f44965e0c890744")
+            #expect(model.capabilities.nativeSampleRates == .fixed(48_000))
+            #expect(InworldSoundIsolationModel(assets: .builtInV1_5).policy == nil)
+
+            #expect(InworldSoundIsolationModel().checkpoint == .offline)
+            #expect(InworldSoundIsolationModel().policy == nil)
+        }
+
+        @Test func attributionNamesTheVersion() {
+            let version1 = InworldSoundIsolationModel().attribution
+            #expect(version1.contains("(voice-isolator-v1)"))
+            #expect(version1.hasSuffix("https://huggingface.co/inworld/voice-isolator"))
+            let version1_5 = InworldSoundIsolationModel(assets: .builtInV1_5).attribution
+            #expect(version1_5.contains("(voice-isolator-v1.5)"))
+            #expect(version1_5.hasSuffix("https://huggingface.co/inworld/voice-isolator-v1.5"))
+            // The version of a file that the app supplies is not known.
+            let file = InworldSoundIsolationModel(assets: .file(URL(fileURLWithPath: "/tmp/a.safetensors"))).attribution
+            #expect(file.contains("Copyright 2026 Inworld AI") && !file.contains("-v1"))
+        }
+
+        /// A policy that the built-in checkpoint does not have is an error before a download.
+        @Test func policyWithVersion1IsRefusedBeforeTheDownload() async throws {
+            try await withTemporaryDirectory { directory in
+                let data = InworldFixture.bytes(64)
+                let server = StubModelServer(files: [InworldFixture.path: data])
+                let model = InworldSoundIsolationModel(
+                    policy: .foreground,
+                    checkpoint: InworldFixture.checkpoint(for: data),
+                    store: server.makeStore(root: directory)
+                )
+                let isUnsupported: (any Error) -> Bool = {
+                    ($0 as? SoundIsolationError)?.kind == .unsupportedConfiguration
+                }
+                await #expect {
+                    _ = try await model.assetInstallationRequest()
+                } throws: {
+                    isUnsupported($0)
+                }
+                await #expect {
+                    _ = try await model.makeExecutor(
+                        for: SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                    )
+                } throws: {
+                    isUnsupported($0)
+                }
+                #expect(server.requests.isEmpty)
+            }
+        }
+
         // MARK: - Cache location
 
         @Test func cacheFollowsTheHuggingFaceEnvironment() {

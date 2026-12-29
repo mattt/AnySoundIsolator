@@ -33,6 +33,46 @@
         var dualMode: Bool
         var lookaheadFrames: Int
         var modeFilm: Bool
+        /// The fields that `voice-isolator-v1.5` added, which have no effect in a checkpoint without them.
+        var voices = VoiceFields()
+
+        /// The fields for a choice of voices, with the defaults of `model.py`.
+        ///
+        /// The package uses the first one.
+        /// The others describe the branch for sung vocals, which the policies for speech skip.
+        struct VoiceFields: Decodable, Equatable {
+            /// Whether the checkpoint has one learned row for each policy.
+            var policyKnob = false
+            var twoStemVocals = false
+            var vocalsGatedBranch = false
+            var vocalsRefineBlocks = 0
+            var stereoCrossChannel = false
+            var vocalsChunkSeconds = 0.0
+
+            enum CodingKeys: String, CodingKey {
+                case policyKnob = "voice_policy_knob"
+                case twoStemVocals = "two_stem_vocals"
+                case vocalsGatedBranch = "vocals_gated_branch"
+                case vocalsRefineBlocks = "vocals_refine_blocks"
+                case stereoCrossChannel = "stereo_cross_channel"
+                case vocalsChunkSeconds = "vocals_chunk_seconds"
+            }
+
+            init() {}
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                func read<Value: Decodable>(_ value: inout Value, _ key: CodingKeys) throws {
+                    value = try container.decodeIfPresent(Value.self, forKey: key) ?? value
+                }
+                try read(&policyKnob, .policyKnob)
+                try read(&twoStemVocals, .twoStemVocals)
+                try read(&vocalsGatedBranch, .vocalsGatedBranch)
+                try read(&vocalsRefineBlocks, .vocalsRefineBlocks)
+                try read(&stereoCrossChannel, .stereoCrossChannel)
+                try read(&vocalsChunkSeconds, .vocalsChunkSeconds)
+            }
+        }
 
         enum CodingKeys: String, CodingKey {
             case width
@@ -91,7 +131,8 @@
                 }
             }
             let unknown = fields.filter { name, field in
-                CodingKeys(rawValue: name) == nil && requiredValues[name] == nil
+                CodingKeys(rawValue: name) == nil && VoiceFields.CodingKeys(rawValue: name) == nil
+                    && requiredValues[name] == nil
                     && !Self.trainingFields.contains(name) && !Self.isOff(field)
             }
             if !unknown.isEmpty {
@@ -99,6 +140,7 @@
                 throw Self.refuse("the package does not implement these fields of its configuration: \(names)")
             }
             self = try JSONDecoder().decode(Self.self, from: json)
+            voices = try JSONDecoder().decode(VoiceFields.self, from: json)
         }
 
         /// Whether a value is zero, false, null, or empty.
@@ -167,6 +209,25 @@
                 || overlapSeconds < 0 || overlapSeconds > chunkSeconds || windowSamples.chunk < 1
             {
                 throw Self.refuse("windows of \(chunkSeconds) s that overlap by \(overlapSeconds) s")
+            }
+            try validateVoices()
+        }
+
+        /// Checks the fields for a choice of voices against each other, as `model.py` does.
+        private func validateVoices() throws {
+            if voices.twoStemVocals != voices.vocalsGatedBranch || (voices.vocalsGatedBranch && !voices.policyKnob) {
+                throw Self.refuse("a vocals branch without the fields that it needs")
+            }
+            let hasVocalsSetting =
+                voices.vocalsRefineBlocks != 0 || voices.stereoCrossChannel || voices.vocalsChunkSeconds != 0
+            if voices.vocalsRefineBlocks < 0 || (hasVocalsSetting && !voices.vocalsGatedBranch) {
+                throw Self.refuse("settings for a vocals branch that the checkpoint does not have")
+            }
+            if voices.vocalsChunkSeconds != 0,
+                voices.vocalsChunkSeconds * Double(sampleRate) < Double(nFFT)
+                    || overlapSeconds > voices.vocalsChunkSeconds / 2
+            {
+                throw Self.refuse("vocals windows of \(voices.vocalsChunkSeconds) s")
             }
         }
 
