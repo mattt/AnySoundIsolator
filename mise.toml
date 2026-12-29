@@ -49,8 +49,12 @@ description = "Download Inworld's golden parity fixtures (8 MB, CC BY 4.0) into 
 run = "scripts/fetch-fixtures.sh"
 
 [tasks."prepare:inworld"]
-description = "Download and verify the Inworld checkpoint (256 MB) in the Hugging Face cache"
+description = "Download and verify the Inworld version 1 checkpoint (256 MB) in the Hugging Face cache"
 run = "mise run _swift:mlx -- run --only-use-versions-from-resolved-file --traits MLX silence prepare --model inworld"
+
+[tasks."prepare:inworld-v1.5"]
+description = "Download and verify the Inworld version 1.5 checkpoint (524 MB) in the Hugging Face cache"
+run = "mise run _swift:mlx -- run --only-use-versions-from-resolved-file --traits MLX silence prepare --model inworld-v1.5"
 
 [tasks.lint]
 description = "Check the formatting of the Swift sources"
