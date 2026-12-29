@@ -218,8 +218,8 @@ enum TestAudio {
     }
 
     /// Collects a stream into one array for each channel, and checks that its pieces are in order.
-    static func collect<Source: AsyncSequence>(
-        _ stream: IsolationStream<Source>
+    static func collect(
+        _ stream: some AsyncSequence<IsolatedAudio, any Error>
     ) async throws -> (isolated: [[Float]], source: [[Float]], pieces: Int) {
         var isolated: [[Float]] = []
         var source: [[Float]] = []

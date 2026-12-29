@@ -4,10 +4,10 @@
     import Foundation
     import Testing
 
-    /// Tests with Inworld's released checkpoint and golden fixtures, through the package's public API.
+    /// Tests with Inworld's released checkpoints and golden fixtures, through the package's public API.
     ///
     /// Set `ENABLE_INWORLD_TESTS=1` to run them, as `mise run test:parity` does.
-    /// They download the checkpoint (256 MB) unless it is in the Hugging Face cache,
+    /// They download the checkpoints (256 MB and 524 MB) unless they are in the Hugging Face cache,
     /// and they read the fixtures that `mise run fetch:fixtures` puts in `Fixtures/`.
     @Suite(.enabled(if: shouldRunInworldTests), .serialized) struct InworldParityTests {
         /// The largest error that Inworld's own parity test accepts.
@@ -18,8 +18,10 @@
             .deletingLastPathComponent().appending(path: "Fixtures")
 
         /// Returns an isolator whose checkpoint is installed.
-        static func isolator() async throws -> SoundIsolator {
-            let isolator = SoundIsolator(model: InworldSoundIsolationModel())
+        static func isolator(
+            _ model: InworldSoundIsolationModel = InworldSoundIsolationModel()
+        ) async throws -> SoundIsolator {
+            let isolator = SoundIsolator(model: model)
             if let request = try await isolator.assetInstallationRequest() {
                 try await request.downloadAndInstall()
             }
@@ -48,9 +50,14 @@
         }
 
         /// The file path of the public API gives Inworld's reference render.
-        @Test(arguments: ["offline_3s", "offline_11s"])
-        func fileMatchesTheGoldenFixture(fixture: String) async throws {
-            let isolator = try await Self.isolator()
+        @Test(arguments: [
+            ("offline_3s", InworldSoundIsolationModel()),
+            ("offline_11s", InworldSoundIsolationModel()),
+            ("v1.5_both_3s", InworldSoundIsolationModel(assets: .builtInV1_5, policy: .both)),
+            ("v1.5_foreground_11s", InworldSoundIsolationModel(assets: .builtInV1_5, policy: .foreground)),
+        ])
+        func fileMatchesTheGoldenFixture(fixture: String, model: InworldSoundIsolationModel) async throws {
+            let isolator = try await Self.isolator(model)
             let expected = try Self.expectedArray(fixture)
             try await withTemporaryDirectory { directory in
                 let output = directory.appending(path: "voice.wav")
@@ -68,6 +75,30 @@
                 print("parity: \(fixture) file: maximum absolute error \(error), \(below) dB below the signal")
                 #expect(error <= Self.tolerance)
             }
+        }
+
+        /// With version 1.5, a stream of each policy matches the file,
+        /// also while a stream of the other policy uses the same weights.
+        @Test func streamsOfTwoPoliciesMatchTheirFiles() async throws {
+            let source = Self.fixtures.appending(path: "v1.5_foreground_11s/input.wav")
+            let input = try await TestAudio.read(source)[0]
+            let foreground = try await Self.isolator(
+                InworldSoundIsolationModel(assets: .builtInV1_5, policy: .foreground)
+            )
+            let both = try await Self.isolator(InworldSoundIsolationModel(assets: .builtInV1_5, policy: .both))
+            async let foregroundStream = TestAudio.collect(foreground.streamIsolation(contentsOf: source))
+            async let bothStream = TestAudio.collect(both.streamIsolation(contentsOf: source))
+            let streams = try await (foregroundStream.isolated[0], bothStream.isolated[0])
+            let whole = try await foreground.isolate(try TestAudio.buffer([input]))
+            let wholeBoth = try await both.isolate(try TestAudio.buffer([input]))
+            let error = TestAudio.maximumDifference(streams.0, try Self.expectedArray("v1.5_foreground_11s"))
+            print("parity: v1.5_foreground_11s stream beside a stream of both: \(error)")
+            #expect(error <= Self.tolerance)
+            #expect(TestAudio.maximumDifference(streams.0, TestAudio.channels(whole.buffer)[0]) <= 1e-6)
+            #expect(TestAudio.maximumDifference(streams.1, TestAudio.channels(wholeBoth.buffer)[0]) <= 1e-6)
+            let between = TestAudio.maximumDifference(streams.0, streams.1)
+            print("parity: v1.5 foreground against both, 11 s: \(between)")
+            #expect(between > Self.tolerance)
         }
 
         /// A stream in pieces of any size, and one buffer, give the frames that the file gives.
