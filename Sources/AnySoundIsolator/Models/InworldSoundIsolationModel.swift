@@ -55,8 +55,9 @@
     /// Use this model for recordings.
     ///
     /// The model is slower than ``SystemSoundIsolationModel`` and uses much more memory.
-    /// On an Apple M4 Max on 2026-11-20, it isolated about 10 seconds of audio in each second,
+    /// On an Apple M4 Max on 2026-11-20, version 1 isolated about 10 seconds of audio in each second,
     /// and the process had a peak memory footprint of 4.2 to 4.6 GB, whatever the length of the audio.
+    /// On 2026-12-29, the peak was 4.0 to 5.0 GB with version 1.5 for one minute of audio.
     /// Streams that are open at the same time share the loaded weights and render their windows in turn.
     ///
     /// The model limits MLX's cache of free GPU buffers, `Memory.cacheLimit`, to 512 MiB
