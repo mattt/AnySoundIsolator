@@ -56,40 +56,99 @@
             case modeFilm = "mode_film"
         }
 
+        /// Fields that affect only training, which `TRAINING_ONLY_FIELDS` in `model.py` lists.
+        private static let trainingFields: Set<String> = [
+            "activation_checkpointing", "checkpoint_every", "attention_backend", "offline_mode_prob", "dual_distill",
+            "hint_sha256", "hint_bf16", "grid_width", "grid_hidden", "grid_kernel", "grid_stride", "grid_heads",
+            "grid_qk_channels", "grid_output", "grid_normalize_input", "decision_head",
+        ]
+
+        /// Fields that a checkpoint can leave out, and that have only one value that the package implements.
+        private static var requiredValues: [String: NSObject] {
+            [
+                "representation": "bands" as NSString,
+                "decoder_type": "complex_mask_residual" as NSString,
+                "hint_checkpoint": NSNull(),
+                "offline_passes": 1 as NSNumber,
+            ]
+        }
+
+        /// Reads the configuration from the JSON object in a checkpoint's metadata.
+        ///
+        /// A field that the package does not know can change what the network computes,
+        /// so the initializer refuses it, as `from_dict` in `model.py` does,
+        /// unless its value is zero, false, null, or empty, which turns the feature off.
+        ///
+        /// - Throws: ``SoundIsolationError/unsupportedCheckpoint(_:)`` when the package does not implement a field,
+        ///   or a decoding error when the data is not a configuration.
+        init(json: Data) throws {
+            // For JSON that is not an object, the decoder below throws the error.
+            let fields = try JSONSerialization.jsonObject(with: json) as? [String: NSObject] ?? [:]
+            let requiredValues = Self.requiredValues
+            for (name, value) in requiredValues.sorted(by: { $0.key < $1.key }) {
+                if let field = fields[name], field != value {
+                    throw Self.refuse("the package does not implement this value of \(name)")
+                }
+            }
+            let unknown = fields.filter { name, field in
+                CodingKeys(rawValue: name) == nil && requiredValues[name] == nil
+                    && !Self.trainingFields.contains(name) && !Self.isOff(field)
+            }
+            if !unknown.isEmpty {
+                let names = unknown.keys.sorted().joined(separator: ", ")
+                throw Self.refuse("the package does not implement these fields of its configuration: \(names)")
+            }
+            self = try JSONDecoder().decode(Self.self, from: json)
+        }
+
+        /// Whether a value is zero, false, null, or empty.
+        private static func isOff(_ value: NSObject) -> Bool {
+            switch value {
+            case is NSNull: true
+            // JSONSerialization reads true and false as numbers.
+            case let number as NSNumber: number.doubleValue == 0
+            case let string as NSString: string.length == 0
+            case let array as NSArray: array.count == 0
+            case let object as NSDictionary: object.count == 0
+            default: false
+            }
+        }
+
+        private static func refuse(_ reason: String) -> SoundIsolationError {
+            .unsupportedCheckpoint("The Inworld checkpoint is not supported: \(reason).")
+        }
+
         /// Checks that the package implements the architecture.
         ///
         /// - Throws: ``SoundIsolationError/unsupportedCheckpoint(_:)`` with the reason.
         func validate() throws {
-            func refuse(_ reason: String) -> SoundIsolationError {
-                .unsupportedCheckpoint("The Inworld checkpoint is not supported: \(reason).")
-            }
             if causal || dualMode || lookaheadFrames != 0 || modeFilm {
-                throw refuse("the package runs the offline checkpoint, not a causal or dual-mode one")
+                throw Self.refuse("the package runs the offline checkpoint, not a causal or dual-mode one")
             }
             if blockTypes.contains(where: { $0 != "transformer" && $0 != "mamba" }) {
-                throw refuse("unknown block type in \(blockTypes)")
+                throw Self.refuse("unknown block type in \(blockTypes)")
             }
             // The limits are far above the released checkpoint.
             // They keep the arithmetic on these values, and the sizes of the arrays, in range.
             if !(1 ... 65_536).contains(width) || !(1 ... 1_024).contains(numHeads) || width % (2 * numHeads) != 0 {
-                throw refuse("width \(width) with \(numHeads) heads")
+                throw Self.refuse("width \(width) with \(numHeads) heads")
             }
             if !(1 ... 64).contains(mambaExpand) || !(1 ... 1_024).contains(mambaConv) {
-                throw refuse("expansion \(mambaExpand) with a convolution of \(mambaConv) taps")
+                throw Self.refuse("expansion \(mambaExpand) with a convolution of \(mambaConv) taps")
             }
             if blockTypes.count > 1_024 {
-                throw refuse("\(blockTypes.count) blocks")
+                throw Self.refuse("\(blockTypes.count) blocks")
             }
             if mambaState < 1 || mambaState > InworldSelectiveScan.maximumStates {
-                throw refuse("state size \(mambaState)")
+                throw Self.refuse("state size \(mambaState)")
             }
             if exclusiveSelfAttention && exclusiveAxes != "time" {
-                throw refuse("exclusive attention along \(exclusiveAxes)")
+                throw Self.refuse("exclusive attention along \(exclusiveAxes)")
             }
             if bandPlan.count > 1_024
                 || bandPlan.contains(where: { $0.count != 2 || $0.contains { !(0 ... 1_000_000).contains($0) } })
             {
-                throw refuse("band plan \(bandPlan)")
+                throw Self.refuse("band plan \(bandPlan)")
             }
             // With a hop as long as the window, the periodic Hann window's envelope is zero
             // at the start of each frame, and `torch.istft` refuses it.
@@ -98,16 +157,16 @@
             if !(1 ... 768_000).contains(sampleRate) || !(2 ... 1_048_576).contains(nFFT)
                 || !nFFT.isMultiple(of: 2) || !(1 ..< nFFT).contains(hopLength)
             {
-                throw refuse("sample rate \(sampleRate), FFT size \(nFFT), hop \(hopLength)")
+                throw Self.refuse("sample rate \(sampleRate), FFT size \(nFFT), hop \(hopLength)")
             }
             if !correctionBound.isFinite {
-                throw refuse("correction bound \(correctionBound)")
+                throw Self.refuse("correction bound \(correctionBound)")
             }
             // Check the durations before `windowSamples` converts them to whole samples.
             if !chunkSeconds.isFinite || !overlapSeconds.isFinite || chunkSeconds <= 0 || chunkSeconds > 3_600
                 || overlapSeconds < 0 || overlapSeconds > chunkSeconds || windowSamples.chunk < 1
             {
-                throw refuse("windows of \(chunkSeconds) s that overlap by \(overlapSeconds) s")
+                throw Self.refuse("windows of \(chunkSeconds) s that overlap by \(overlapSeconds) s")
             }
         }
 

@@ -182,8 +182,17 @@
              "sample_rate": 48000, "width": 16}
             """
 
+        /// Returns a configuration with more fields, or with other values for its fields.
+        static func configuration(_ json: String, setting fields: String) throws -> String {
+            func object(_ json: String) throws -> [String: Any] {
+                try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] ?? [:]
+            }
+            let merged = try object(json).merging(object("{\(fields)}")) { $1 }
+            return String(decoding: try JSONSerialization.data(withJSONObject: merged), as: UTF8.self)
+        }
+
         static func configuration(_ json: String) throws -> InworldConfiguration {
-            try JSONDecoder().decode(InworldConfiguration.self, from: Data(json.utf8))
+            try InworldConfiguration(json: Data(json.utf8))
         }
 
         /// Writes a checkpoint file with random weights for the small configuration.
@@ -192,6 +201,7 @@
         /// without a download.
         static func writeSmallCheckpoint(
             to url: URL,
+            configuration json: String = smallConfiguration,
             changing change: (inout [String: MLXArray]) -> Void = { _ in }
         ) throws {
             let configuration = try configuration(smallConfiguration)
@@ -258,7 +268,7 @@
                 }
             }
             change(&arrays)
-            try save(arrays: arrays, metadata: ["config": smallConfiguration], url: url)
+            try save(arrays: arrays, metadata: ["config": json], url: url)
         }
     }
 

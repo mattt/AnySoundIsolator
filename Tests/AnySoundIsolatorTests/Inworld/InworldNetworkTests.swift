@@ -974,6 +974,29 @@
             }
         }
 
+        /// A checkpoint with a field that the package does not implement is an error before any audio runs,
+        /// although the file has every weight that the network reads.
+        @Test func checkpointWithAnUnknownFieldIsRefused() async throws {
+            try await withTemporaryDirectory { directory in
+                let checkpoint = directory.appending(path: "small.safetensors")
+                let json = try InworldFixture.configuration(
+                    InworldFixture.smallConfiguration,
+                    setting: #""future_knob": true"#
+                )
+                try InworldFixture.writeSmallCheckpoint(to: checkpoint, configuration: json)
+                let model = InworldSoundIsolationModel(assets: .file(checkpoint))
+                let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                await #expect {
+                    _ = try await model.makeExecutor(for: request)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return error.message.contains("future_knob")
+                }
+            }
+        }
+
         @Test func fileThatIsNotACheckpointIsRefused() async throws {
             try await withTemporaryDirectory { directory in
                 let file = directory.appending(path: "other.safetensors")

@@ -165,6 +165,46 @@
             }
         }
 
+        /// The fields of `voice-isolator-v1.5` are not in version 1, and they change what the network computes.
+        @Test func configurationWithFieldsThatThePackageDoesNotKnowIsRefused() throws {
+            let refused = [
+                #""voice_policy_knob": true, "two_stem_vocals": true, "vocals_chunk_seconds": 12.0"#,
+                #""voice_policy_knob": true"#, #""future_knob": 7"#, #""future_knob": -0.5"#, #""future_knob": "on""#,
+                #""future_knob": [0]"#, #""future_knob": {"rows": 0}"#, #""lookahead_frames_choices": [0, 2]"#,
+                #""attention_window_frames": 1200"#, #""representation": "full_grid""#, #""representation": null"#,
+                #""decoder_type": "positive_real""#, #""hint_checkpoint": "h.pt""#, #""offline_passes": 2"#,
+            ]
+            for fields in refused {
+                let json = try InworldFixture.configuration(InworldFixture.offlineConfiguration, setting: fields)
+                let names = try #require(
+                    try JSONSerialization.jsonObject(with: Data("{\(fields)}".utf8)) as? [String: Any]
+                ).keys
+                #expect("The package refuses \(fields).") {
+                    try InworldFixture.configuration(json)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return names.allSatisfy { error.message.contains($0) }
+                }
+            }
+        }
+
+        /// A field that is off, that only training reads, or that has the value the package implements is accepted.
+        @Test func configurationWithFieldsThatChangeNothingIsAccepted() throws {
+            let released = try InworldFixture.configuration(InworldFixture.offlineConfiguration)
+            let accepted = [
+                #""future_knob": 0"#, #""future_knob": 0.0"#, #""future_knob": false"#, #""future_knob": null"#,
+                #""future_knob": """#, #""future_knob": []"#, #""future_knob": {}"#, #""checkpoint_every": 500"#,
+                #""representation": "bands", "decoder_type": "complex_mask_residual""#,
+                #""hint_checkpoint": null, "offline_passes": 1"#,
+            ]
+            for fields in accepted {
+                let json = try InworldFixture.configuration(InworldFixture.offlineConfiguration, setting: fields)
+                #expect(try InworldFixture.configuration(json) == released, "\(fields)")
+            }
+        }
+
         @Test func streamingCheckpointsAreRefused() throws {
             var configuration = try InworldFixture.configuration(InworldFixture.offlineConfiguration)
             configuration.causal = true
