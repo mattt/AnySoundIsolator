@@ -319,8 +319,11 @@ If you want a dry voice from a recording in an echoing room, use version 1.
 Version 1.5 keeps the voice in its room.
 
 Version 1 has no choice of policy.
-If you pass a `policy` with it, `assetInstallationRequest()` and isolation throw a `SoundIsolationError`
-with kind `.unsupportedConfiguration`, before any download.
+If you pass a `policy` with `.builtIn`, `assetInstallationRequest()` and isolation
+throw a `SoundIsolationError` with kind `.unsupportedConfiguration`, before any download.
+For a file that you supply, only the file tells which policies it has.
+If it does not have the `policy`, isolation throws the same kind of error after it reads the file,
+and `assetInstallationRequest()` does not.
 
 Version 1.5 can also separate sung vocals from music, in stereo.
 The package does not have that policy.

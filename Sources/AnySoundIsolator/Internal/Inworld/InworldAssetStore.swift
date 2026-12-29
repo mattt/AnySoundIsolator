@@ -2,7 +2,8 @@
 // Copyright 2026 Inworld AI, licensed under the Apache License, Version 2.0.
 // It adapts the entries `voice-isolator-v1` and `voice-isolator-v1.5` in `src/inworld/voice_isolation/registry.py`.
 // This file was changed from the original:
-// only the repository, revision, file name, size, and SHA-256 digest are copied;
+// only the repository, revision, file name, and SHA-256 digest are copied;
+// the sizes are those that Hugging Face reports for the files;
 // the code that downloads and verifies the file is new.
 // See the NOTICE file.
 
@@ -28,7 +29,8 @@
 
         /// `voice-isolator-v1`, the offline checkpoint, with 8-second windows that overlap by 2 seconds.
         ///
-        /// The values are those that `registry.py` in Inworld's package records.
+        /// The size is the one that Hugging Face reports.
+        /// The other values are those that `registry.py` in Inworld's package records.
         static let offline = InworldCheckpoint(
             repository: "inworld/voice-isolator",
             revision: "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970",

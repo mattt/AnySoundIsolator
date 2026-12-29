@@ -21,8 +21,9 @@ only with the MLX package trait:
 - Internal/Inworld/InworldWindowAssembler.swift ports the window placement
   of VoiceIsolatorNetwork.enhance in src/inworld/voice_isolation/model.py.
 - Internal/Inworld/InworldAssetStore.swift copies the repository, revision,
-  file name, size, and SHA-256 digest of voice-isolator-v1 and
-  voice-isolator-v1.5 from src/inworld/voice_isolation/registry.py.
+  file name, and SHA-256 digest of voice-isolator-v1 and voice-isolator-v1.5
+  from src/inworld/voice_isolation/registry.py. The file sizes are those that
+  Hugging Face reports.
 
 Changes from the original: the code is rewritten in Swift for MLX; the Metal
 kernel reads its sizes from the shapes of its inputs, always applies the gate,
