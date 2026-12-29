@@ -974,6 +974,38 @@
             }
         }
 
+        /// A weight of the right shape that is not a real floating-point array is an error with the weight's name,
+        /// before the network computes with it.
+        @Test(arguments: [
+            ("policy_embedding.weight", DType.complex64),
+            ("blocks.0.time_transformer.attn.qkv.weight", .complex64),
+            ("band_embedding", .int32),
+        ])
+        func checkpointWithAWrongTypeIsRefused(name: String, type: DType) async throws {
+            try await withTemporaryDirectory { directory in
+                let checkpoint = directory.appending(path: "small.safetensors")
+                let json = try InworldFixture.configuration(
+                    InworldFixture.smallConfiguration,
+                    setting: InworldFixture.voiceFields
+                )
+                try InworldFixture.writeSmallCheckpoint(to: checkpoint, configuration: json) { arrays in
+                    let weight = arrays[name]
+                    #expect(weight != nil)
+                    arrays[name] = weight?.asType(type)
+                }
+                let isolator = SoundIsolator(model: InworldSoundIsolationModel(assets: .file(checkpoint)))
+                let buffer = try TestAudio.buffer([TestAudio.voice(seconds: 0.1)])
+                await #expect {
+                    _ = try await isolator.isolate(buffer)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return error.message.contains(name)
+                }
+            }
+        }
+
         /// A row of the policy embedding changes the voice, and a row of zeros gives the network without policies.
         /// The policies share one loaded checkpoint, whose weights for vocals are not evaluated.
         @Test func policiesSelectTheirRowsOfOneCheckpoint() async throws {

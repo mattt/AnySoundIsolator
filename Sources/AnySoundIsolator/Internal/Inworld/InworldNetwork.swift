@@ -51,6 +51,13 @@
                             + "the weight \(name) has the shape \(actual), not [\(expected)]."
                     )
                 }
+                // MLX counts a complex type as a floating-point type.
+                guard array.dtype.isFloatingPoint, !array.dtype.isComplex else {
+                    throw SoundIsolationError.unsupportedCheckpoint(
+                        "The Inworld checkpoint is not supported: "
+                            + "the weight \(name) has the type \(array.dtype), not a real floating-point type."
+                    )
+                }
                 names.insert(name)
                 return array
             }
