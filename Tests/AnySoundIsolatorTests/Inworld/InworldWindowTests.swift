@@ -209,7 +209,7 @@
             #""two_stem_vocals": true, "vocals_gated_branch": true"#,
             #""voice_policy_knob": true, "vocals_gated_branch": true"#,
             #""voice_policy_knob": true, "vocals_refine_blocks": 4"#,
-            #""voice_policy_knob": true, "vocals_refine_blocks": -1"#,
+            #""voice_policy_knob": true, "two_stem_vocals": true, "vocals_gated_branch": true, "vocals_refine_blocks": -1"#,
             #""stereo_cross_channel": true"#,
             #""vocals_chunk_seconds": 12.0"#,
             #""voice_policy_knob": true, "two_stem_vocals": true, "vocals_gated_branch": true, "vocals_chunk_seconds": 3"#,
