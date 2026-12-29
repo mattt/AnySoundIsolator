@@ -199,28 +199,21 @@
 
         /// Creates a model without loading weights, and without file system or network access.
         ///
-        /// A checkpoint with a choice of ``Policy`` keeps the main speaker.
-        ///
-        /// - Parameter assets: The source of the checkpoint file.
-        public init(assets: Assets = .builtIn) {
-            self.init(assets: assets, policy: nil, checkpoint: Self.checkpoint(for: assets), store: .shared)
-        }
-
-        /// Creates a model that keeps the voices of a policy,
-        /// without loading weights, and without file system or network access.
-        ///
-        /// The checkpoint must have the policy.
+        /// The checkpoint must have the policy that you pass.
         /// ``Assets/builtIn``, version 1, has none.
-        /// With it, ``assetInstallationRequest()`` and isolation throw a ``SoundIsolationError``
-        /// with kind ``SoundIsolationError/Kind/unsupportedConfiguration``.
-        /// For a file that the app supplies, isolation reads the policies from the file.
+        /// With it and a policy, ``assetInstallationRequest()`` and isolation throw a ``SoundIsolationError``
+        /// with kind ``SoundIsolationError/Kind/unsupportedConfiguration``, before any download.
+        /// For a file that the app supplies, only the file tells which policies it has.
+        /// If it does not have the policy, isolation throws the same kind of error after it reads the file,
+        /// and ``assetInstallationRequest()`` does not.
         ///
         /// - Parameters:
-        ///   - assets: The source of the checkpoint file.
-        ///   - policy: Whose voice to keep.
-        // Without the attribute, `InworldSoundIsolationModel.init` is ambiguous in code that uses it as a function.
-        @_disfavoredOverload
-        public init(assets: Assets, policy: Policy) {
+        ///   - assets: The source of the checkpoint file. The default is version 1.
+        ///   - policy: Whose voice to keep, or `nil` for the checkpoint's default.
+        ///     Version 1 has one behavior, which keeps the main speaker, and `nil` is the only value that it accepts.
+        ///     For version 1.5, `nil` means ``Policy/foreground``.
+        ///     For a file that the app supplies, `nil` means the default of the version in the file.
+        public init(assets: Assets = .builtIn, policy: Policy? = nil) {
             self.init(assets: assets, policy: policy, checkpoint: Self.checkpoint(for: assets), store: .shared)
         }
 

@@ -46,9 +46,7 @@ struct ModelOptions: ParsableArguments {
             case .inworld:
                 SoundIsolator(model: InworldSoundIsolationModel())
             case .inworldV1_5:
-                SoundIsolator(
-                    model: InworldSoundIsolationModel(assets: .builtInV1_5, policy: voicePolicy ?? .foreground)
-                )
+                SoundIsolator(model: InworldSoundIsolationModel(assets: .builtInV1_5, policy: voicePolicy))
         #endif
         }
     }

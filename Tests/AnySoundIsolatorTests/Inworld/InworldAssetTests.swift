@@ -1071,6 +1071,8 @@
 
             #expect(InworldSoundIsolationModel().checkpoint == .offline)
             #expect(InworldSoundIsolationModel().policy == nil)
+            // Here the internal initializer is visible too, and the call still means the public one.
+            #expect(InworldSoundIsolationModel(policy: .foreground).assets == .builtIn)
         }
 
         @Test func attributionNamesTheVersion() {
