@@ -218,6 +218,8 @@
         /// - Parameters:
         ///   - assets: The source of the checkpoint file.
         ///   - policy: Whose voice to keep.
+        // Without the attribute, `InworldSoundIsolationModel.init` is ambiguous in code that uses it as a function.
+        @_disfavoredOverload
         public init(assets: Assets, policy: Policy) {
             self.init(assets: assets, policy: policy, checkpoint: Self.checkpoint(for: assets), store: .shared)
         }
