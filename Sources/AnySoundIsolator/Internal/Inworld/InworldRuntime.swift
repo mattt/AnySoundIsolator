@@ -134,7 +134,9 @@
             }
             let configuration: InworldConfiguration
             do {
-                configuration = try JSONDecoder().decode(InworldConfiguration.self, from: Data(json.utf8))
+                configuration = try InworldConfiguration(json: Data(json.utf8))
+            } catch let error as SoundIsolationError {
+                throw error
             } catch {
                 throw SoundIsolationError.unsupportedCheckpoint(
                     "The configuration in \(name) cannot be read: \(error.localizedDescription)"
