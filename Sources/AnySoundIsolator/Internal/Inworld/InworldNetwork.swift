@@ -21,8 +21,14 @@
         /// The network reads its sizes from the configuration.
         /// A weight with another shape is an error here, with the weight's name,
         /// before MLX computes with it.
-        struct WeightStore {
-            let arrays: [String: MLXArray]
+        final class WeightStore {
+            private let arrays: [String: MLXArray]
+            /// The names of the weights that the network looked up.
+            private(set) var names: Set<String> = []
+
+            init(arrays: [String: MLXArray]) {
+                self.arrays = arrays
+            }
 
             /// Returns a weight after a check of its shape.
             ///
@@ -45,6 +51,14 @@
                             + "the weight \(name) has the shape \(actual), not [\(expected)]."
                     )
                 }
+                // MLX counts a complex type as a floating-point type.
+                guard array.dtype.isFloatingPoint, !array.dtype.isComplex else {
+                    throw SoundIsolationError.unsupportedCheckpoint(
+                        "The Inworld checkpoint is not supported: "
+                            + "the weight \(name) has the type \(array.dtype), not a real floating-point type."
+                    )
+                }
+                names.insert(name)
                 return array
             }
 
@@ -393,11 +407,17 @@
         let edges: [Range<Int>]
         let encoders: [BandEncoder]
         let bandEmbedding: MLXArray
+        /// One learned row for each of ``InworldSoundIsolationModel/Policy/speech``, in that order,
+        /// or `nil` for a checkpoint whose one policy is fixed in its weights.
+        let policyEmbedding: MLXArray?
         let blocks: [Block]
         let decoderScale: MLXArray
         let decoderShift: MLXArray
         let heads: [BandHead]
         let transform: InworldSpectralTransform
+        /// The names of the weights that the network uses.
+        /// A checkpoint can have others, such as those of the vocals branch in `voice-isolator-v1.5`.
+        let weightNames: Set<String>
 
         init(configuration: InworldConfiguration, weights arrays: [String: MLXArray]) throws {
             try configuration.validate()
@@ -413,6 +433,10 @@
                 )
             }
             bandEmbedding = try w("band_embedding", shape: [edges.count, width])
+            policyEmbedding =
+                configuration.voices.policyKnob
+                ? try w("policy_embedding.weight", shape: [InworldSoundIsolationModel.Policy.speech.count, width])
+                : nil
             blocks = try configuration.blockTypes.enumerated().map { index, kind in
                 kind == "transformer"
                     ? .attention(try DualPathAttention(w, "blocks.\(index)", configuration: configuration))
@@ -434,10 +458,13 @@
                 )
             }
             transform = InworldSpectralTransform(nFFT: configuration.nFFT, hop: configuration.hopLength)
+            weightNames = w.names
         }
 
         /// Band tokens `[batch, bands, frames, width]` of spectra `[batch, frames, bins]`.
-        func encode(_ spectrum: MLXArray) -> MLXArray {
+        ///
+        /// The row of a policy, `[width]`, is added to every token.
+        func encode(_ spectrum: MLXArray, policyRow: MLXArray?) -> MLXArray {
             // Interleave each bin's real and imaginary parts, as view_as_real does.
             let components = stacked([spectrum.realPart(), spectrum.imaginaryPart()], axis: -1)
             let (batch, frames) = (spectrum.dim(0), spectrum.dim(1))
@@ -445,7 +472,8 @@
                 let band = components[0..., 0..., edge, 0...].reshaped(batch, frames, 2 * edge.count)
                 return encoder.projection(encoder.norm(band))
             }
-            return stacked(tokens, axis: 1) + bandEmbedding[.newAxis, 0..., .newAxis, 0...]
+            let features = stacked(tokens, axis: 1) + bandEmbedding[.newAxis, 0..., .newAxis, 0...]
+            return policyRow.map { features + $0 } ?? features
         }
 
         /// The decoder's output `[batch, bins, frames, 4]` for features `[batch, bands, frames, width]`.
@@ -476,9 +504,13 @@
         }
 
         /// The isolated voice `[batch, samples]` of equally long clips `[batch, samples]`.
-        func callAsFunction(_ audio: MLXArray) -> MLXArray {
+        ///
+        /// - Parameters:
+        ///   - audio: The clips.
+        ///   - policyRow: The row of ``policyEmbedding`` for the voices to keep, if the checkpoint has rows.
+        func callAsFunction(_ audio: MLXArray, policyRow: MLXArray? = nil) -> MLXArray {
             let spectrum = transform.forward(audio)
-            var features = encode(spectrum)
+            var features = encode(spectrum, policyRow: policyRow)
             let rope = RotaryTables(frames: spectrum.dim(1), headDim: configuration.width / configuration.numHeads)
             for block in blocks {
                 features = block(features, rope: rope)

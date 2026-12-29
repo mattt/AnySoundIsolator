@@ -7,7 +7,8 @@ struct Prepare: CancellableCommand {
         abstract: "Download and verify the files that the model needs.",
         discussion: """
             The system model needs no files. \
-            The inworld model needs one file of 256 MB, which goes into the Hugging Face cache. \
+            The inworld model needs one file of 256 MB, and the inworld-v1.5 model needs one of 524 MB. \
+            The file goes into the Hugging Face cache. \
             A valid file that is already in the cache is verified and not downloaded again. \
             A cached file that fails verification is removed and downloaded again. \
             If the command reports a verification failure, run it again: \

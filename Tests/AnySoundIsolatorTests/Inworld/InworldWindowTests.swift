@@ -165,11 +165,9 @@
             }
         }
 
-        /// The fields of `voice-isolator-v1.5` are not in version 1, and they change what the network computes.
         @Test func configurationWithFieldsThatThePackageDoesNotKnowIsRefused() throws {
             let refused = [
-                #""voice_policy_knob": true, "two_stem_vocals": true, "vocals_chunk_seconds": 12.0"#,
-                #""voice_policy_knob": true"#, #""future_knob": 7"#, #""future_knob": -0.5"#, #""future_knob": "on""#,
+                #""future_knob": 7"#, #""future_knob": -0.5"#, #""future_knob": "on""#,
                 #""future_knob": [0]"#, #""future_knob": {"rows": 0}"#, #""lookahead_frames_choices": [0, 2]"#,
                 #""attention_window_frames": 1200"#, #""representation": "full_grid""#, #""representation": null"#,
                 #""decoder_type": "positive_real""#, #""hint_checkpoint": "h.pt""#, #""offline_passes": 2"#,
@@ -187,6 +185,42 @@
                     }
                     return names.allSatisfy { error.message.contains($0) }
                 }
+            }
+        }
+
+        @Test func configurationOfVersion1_5IsSupported() throws {
+            let json = try InworldFixture.configuration(
+                InworldFixture.offlineConfiguration,
+                setting: InworldFixture.voiceFields
+            )
+            let configuration = try InworldFixture.configuration(json)
+            try configuration.validate()
+            #expect(configuration.voices.policyKnob)
+            // The windows for speech, not the longer ones for vocals.
+            #expect(configuration.windowSamples == (384_000, 96_000))
+
+            let version1 = try InworldFixture.configuration(InworldFixture.offlineConfiguration)
+            #expect(version1.voices == .init())
+        }
+
+        /// Fields for a choice of voices that contradict each other, as `model.py` refuses them.
+        @Test(arguments: [
+            #""two_stem_vocals": true"#,
+            #""two_stem_vocals": true, "vocals_gated_branch": true"#,
+            #""voice_policy_knob": true, "vocals_gated_branch": true"#,
+            #""voice_policy_knob": true, "vocals_refine_blocks": 4"#,
+            #""voice_policy_knob": true, "two_stem_vocals": true, "vocals_gated_branch": true, "vocals_refine_blocks": -1"#,
+            #""stereo_cross_channel": true"#,
+            #""vocals_chunk_seconds": 12.0"#,
+            #""voice_policy_knob": true, "two_stem_vocals": true, "vocals_gated_branch": true, "vocals_chunk_seconds": 3"#,
+        ])
+        func voiceFieldsThatContradictEachOtherAreRefused(fields: String) throws {
+            let json = try InworldFixture.configuration(InworldFixture.offlineConfiguration, setting: fields)
+            let configuration = try InworldFixture.configuration(json)
+            #expect {
+                try configuration.validate()
+            } throws: { error in
+                (error as? SoundIsolationError)?.kind == .unsupportedCheckpoint
             }
         }
 

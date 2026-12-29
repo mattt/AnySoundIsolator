@@ -97,14 +97,27 @@
         /// The network, compiled by MLX.
         /// MLX fuses chains of elementwise operations into Metal kernels that it builds at run time,
         /// which made a window about 30 percent faster in the port's measurements.
+        /// For a checkpoint with policies, the function applies the first one.
         private let forward: (MLXArray) -> MLXArray
+        /// The network with each policy that the checkpoint has. The functions share the weights.
+        private let policyForwards: [InworldSoundIsolationModel.Policy: (MLXArray) -> MLXArray]
+        /// The policies that the checkpoint has, or none when its one policy is fixed in its weights.
+        nonisolated let policies: Set<InworldSoundIsolationModel.Policy>
 
-        /// Creates a runtime from a function that renders one window, for tests.
-        init(sampleRate: Int, chunk: Int, overlap: Int, forward: @escaping (MLXArray) -> MLXArray) {
+        /// Creates a runtime from functions that render one window.
+        init(
+            sampleRate: Int,
+            chunk: Int,
+            overlap: Int,
+            policyForwards: [InworldSoundIsolationModel.Policy: (MLXArray) -> MLXArray] = [:],
+            forward: @escaping (MLXArray) -> MLXArray
+        ) {
             self.sampleRate = sampleRate
             self.chunk = chunk
             self.overlap = overlap
             self.forward = forward
+            self.policyForwards = policyForwards
+            policies = Set(policyForwards.keys)
             BufferCacheLimit.acquire()
         }
 
@@ -113,6 +126,8 @@
         /// Validates every tensor's byte range against `data` before handing the bytes to MLX
         /// and evaluates tensors one at a time so older MLX memory readers cannot silently read
         /// past the end of `data` or race on a shared reader offset.
+        /// Tensors that the network does not use, such as those for sung vocals, are never evaluated,
+        /// so they take no memory after the load.
         ///
         /// - Parameters:
         ///   - data: The safetensors payload already read from a verified file handle.
@@ -144,7 +159,7 @@
             }
             let network = try Device.withDefaultDevice(.gpu) {
                 let network = try InworldNetwork(configuration: configuration, weights: arrays)
-                for key in arrays.keys.sorted() {
+                for key in network.weightNames.sorted() {
                     if let tensor = arrays[key] {
                         try evaluate([tensor])
                     }
@@ -152,11 +167,21 @@
                 return network
             }
             let (chunk, overlap) = configuration.windowSamples
+            func compiled(_ policyRow: MLXArray?) -> (MLXArray) -> MLXArray {
+                compile(inputs: [], outputs: []) { network($0, policyRow: policyRow) }
+            }
+            var policyForwards: [InworldSoundIsolationModel.Policy: (MLXArray) -> MLXArray] = [:]
+            if let rows = network.policyEmbedding {
+                for (index, policy) in InworldSoundIsolationModel.Policy.speech.enumerated() {
+                    policyForwards[policy] = compiled(rows[index])
+                }
+            }
             self.init(
                 sampleRate: configuration.sampleRate,
                 chunk: chunk,
                 overlap: overlap,
-                forward: compile(inputs: [], outputs: []) { network($0) }
+                policyForwards: policyForwards,
+                forward: InworldSoundIsolationModel.Policy.speech.first.flatMap { policyForwards[$0] } ?? compiled(nil)
             )
         }
 
@@ -350,10 +375,20 @@
         /// MLX stops the process for an error outside an error scope,
         /// so the network, the evaluation, and the read of the result all run in one.
         ///
-        /// - Parameter samples: One window, or a whole clip that is shorter than a window.
+        /// - Parameters:
+        ///   - samples: One window, or a whole clip that is shorter than a window.
+        ///   - policy: The voices to keep, or `nil` for the checkpoint's default.
         /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/backendFailure``
-        ///   when MLX reports an error.
-        func render(_ samples: [Float]) throws -> [Float] {
+        ///   when MLX reports an error,
+        ///   or ``SoundIsolationError/Kind/unsupportedConfiguration`` when the checkpoint does not have the policy.
+        func render(_ samples: [Float], policy: InworldSoundIsolationModel.Policy? = nil) throws -> [Float] {
+            var forward = forward
+            if let policy {
+                guard let policyForward = policyForwards[policy] else {
+                    throw InworldSoundIsolationModel.unsupportedPolicy(policy)
+                }
+                forward = policyForward
+            }
             do {
                 return try Device.withDefaultDevice(.gpu) {
                     try withError { error in
@@ -447,7 +482,8 @@
         /// Returns the runtime for a checkpoint file, which the streams that are open at the same time share.
         ///
         /// The runtime stays in memory while an executor uses it.
-        /// Its weights use about 260 MB.
+        /// Its weights use about 260 MB, whichever checkpoint and policy.
+        /// Streams with different policies share one runtime.
         /// Callers that ask for a file that is not loaded share one load,
         /// and they wait for it without a lock.
         /// Cancelling one caller ends its wait; the load stops when no caller waits for it.

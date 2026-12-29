@@ -5,10 +5,12 @@
     /// A model that isolates voice with Inworld's Voice Isolator, which runs on the GPU with MLX.
     ///
     /// The type exists when the package is built with the `MLX` trait.
-    /// The model is `voice-isolator-v1`, Inworld's offline checkpoint,
+    /// The model is Inworld's offline checkpoint for speech,
     /// in a Swift port whose output matches Inworld's reference renders.
+    /// The default is `voice-isolator-v1`.
     ///
-    /// The model needs one file, `denoiser.safetensors` (256 MB), which isolation never downloads.
+    /// The model needs one file, `denoiser.safetensors`, which isolation never downloads.
+    /// The file is 256 MB for version 1 and 524 MB for version 1.5.
     /// Install it first:
     ///
     /// ```swift
@@ -18,6 +20,25 @@
     /// }
     /// try await isolator.isolate(contentsOf: recording, to: voice)
     /// ```
+    ///
+    /// ## Choose a version
+    ///
+    /// Version 1.5 has a ``Policy``, the choice of whose voice to keep.
+    /// The default is ``Policy/foreground``, the main speaker.
+    /// Use ``Policy/both`` to keep everyone who talks, such as in an interview.
+    ///
+    /// ```swift
+    /// let model = InworldSoundIsolationModel(assets: .builtInV1_5, policy: .both)
+    /// ```
+    ///
+    /// The versions treat a room differently.
+    /// As Inworld describes them, version 1 removes the late part of the room's reverberation,
+    /// and version 1.5 keeps the voice in its room, with the natural reverberation.
+    ///
+    /// The package runs the part of version 1.5 that isolates speech.
+    /// It does not run the part that separates sung vocals from music.
+    ///
+    /// ## Format and timing
     ///
     /// The network takes one channel at 48 kHz.
     /// The isolator resamples other rates,
@@ -34,8 +55,9 @@
     /// Use this model for recordings.
     ///
     /// The model is slower than ``SystemSoundIsolationModel`` and uses much more memory.
-    /// On an Apple M4 Max on 2026-11-20, it isolated about 10 seconds of audio in each second,
+    /// On an Apple M4 Max on 2026-11-20, version 1 isolated about 10 seconds of audio in each second,
     /// and the process had a peak memory footprint of 4.2 to 4.6 GB, whatever the length of the audio.
+    /// On 2026-12-29, the peak was 4.0 to 5.0 GB with version 1.5 for one minute of audio.
     /// Streams that are open at the same time share the loaded weights and render their windows in turn.
     ///
     /// The model limits MLX's cache of free GPU buffers, `Memory.cacheLimit`, to 512 MiB
@@ -73,7 +95,7 @@
         /// More asset sources can be added in future minor releases, so construct values with the static factories.
         public struct Assets: Sendable, Hashable {
             enum Storage: Sendable, Hashable {
-                case builtIn
+                case release(InworldRelease)
                 case file(URL)
             }
 
@@ -83,22 +105,63 @@
                 self.storage = storage
             }
 
-            /// The pinned checkpoint, which an ``AssetInstallationRequest`` downloads from Hugging Face
+            /// The pinned checkpoint of version 1, `voice-isolator-v1` (256 MB), which an ``AssetInstallationRequest`` downloads from Hugging Face
             /// into the Hugging Face cache and verifies.
             ///
             /// The cache is `~/.cache/huggingface/hub`, or the directory that
             /// the `HF_HUB_CACHE` or `HF_HOME` environment variable names.
             /// In a sandboxed app, it is `Application Support/AnySoundIsolator/HuggingFace/hub`
             /// in the app's container, which the package excludes from backups.
-            public static let builtIn = Assets(.builtIn)
+            public static let builtIn = Assets(.release(.v1))
 
-            /// A copy of `denoiser.safetensors` that the app supplies.
+            /// The pinned checkpoint of version 1.5, `voice-isolator-v1.5` (524 MB),
+            /// which an ``AssetInstallationRequest`` downloads and verifies in the same way as ``builtIn``.
+            ///
+            /// This checkpoint has a choice of ``InworldSoundIsolationModel/Policy``.
+            public static let builtInV1_5 = Assets(.release(.v1_5))
+
+            /// A copy of `denoiser.safetensors` that the app supplies, of either version.
             ///
             /// The model uses the file as it is, and neither downloads it nor verifies its digest.
             /// Supplied checkpoint files must be regular files no larger than 1 GiB.
             public static func file(_ url: URL) -> Assets {
                 Assets(.file(url.isFileURL ? url.standardizedFileURL : url))
             }
+        }
+
+        /// Whose voice the model keeps when more than one person talks.
+        ///
+        /// Version 1.5 of the checkpoint has these policies.
+        /// Version 1 has none: it always keeps the main speaker, and it refuses every policy.
+        ///
+        /// More policies can be added in future minor releases, so compare values rather than switching exhaustively.
+        public struct Policy: Sendable, Hashable, CustomStringConvertible {
+            private enum Kind: String, Sendable, Hashable {
+                case foreground
+                case both
+            }
+
+            private let kind: Kind
+
+            private init(_ kind: Kind) {
+                self.kind = kind
+            }
+
+            /// The name of the policy, as Inworld's package spells it.
+            public var description: String { kind.rawValue }
+
+            /// Keep the main speaker, and remove other voices with the noise.
+            ///
+            /// As Inworld describes it, when two people talk at once, the model keeps the louder voice
+            /// and removes one that is a few decibels quieter,
+            /// and it usually keeps both voices when their levels are similar.
+            public static let foreground = Policy(.foreground)
+
+            /// Keep everyone who talks.
+            public static let both = Policy(.both)
+
+            /// The policies for speech, in the order of their rows in the checkpoint. The first is the default.
+            static let speech = [foreground, both]
         }
 
         /// A reason for which the model is unavailable.
@@ -126,28 +189,60 @@
         /// The source of the checkpoint file.
         public let assets: Assets
 
+        /// Whose voice the model keeps, or `nil` for the checkpoint's default.
+        ///
+        /// The default of version 1.5 is ``Policy/foreground``.
+        public let policy: Policy?
+
         let checkpoint: InworldCheckpoint
         let store: InworldAssetStore
 
         /// Creates a model without loading weights, and without file system or network access.
         ///
-        /// - Parameter assets: The source of the checkpoint file.
-        public init(assets: Assets = .builtIn) {
-            self.init(assets: assets, checkpoint: .offline, store: .shared)
+        /// The checkpoint must have the policy that you pass.
+        /// ``Assets/builtIn``, version 1, has none.
+        /// With it and a policy, ``assetInstallationRequest()`` and isolation throw a ``SoundIsolationError``
+        /// with kind ``SoundIsolationError/Kind/unsupportedConfiguration``, before any download.
+        /// For a file that the app supplies, only the file tells which policies it has.
+        /// If it does not have the policy, isolation throws the same kind of error after it reads the file,
+        /// and ``assetInstallationRequest()`` does not.
+        ///
+        /// - Parameters:
+        ///   - assets: The source of the checkpoint file. The default is version 1.
+        ///   - policy: Whose voice to keep, or `nil` for the checkpoint's default.
+        ///     Version 1 has one behavior, which keeps the main speaker, and `nil` is the only value that it accepts.
+        ///     For version 1.5, `nil` means ``Policy/foreground``.
+        ///     For a file that the app supplies, `nil` means the default of the version in the file.
+        public init(assets: Assets = .builtIn, policy: Policy? = nil) {
+            self.init(assets: assets, policy: policy, checkpoint: Self.checkpoint(for: assets), store: .shared)
+        }
+
+        private static func checkpoint(for assets: Assets) -> InworldCheckpoint {
+            switch assets.storage {
+            case .release(let release): release.checkpoint
+            case .file: .offline
+            }
         }
 
         /// Creates a model with a specific checkpoint and store, for tests.
-        init(assets: Assets = .builtIn, checkpoint: InworldCheckpoint, store: InworldAssetStore) {
+        init(
+            assets: Assets = .builtIn,
+            policy: Policy? = nil,
+            checkpoint: InworldCheckpoint,
+            store: InworldAssetStore
+        ) {
             self.assets = assets
+            self.policy = policy
             self.checkpoint = checkpoint
             self.store = store
         }
 
-        /// Voice only, natively mono at 48 kHz for the built-in checkpoint, with automatic resampling and channel policy.
+        /// Voice only, natively mono at 48 kHz for a built-in checkpoint, with automatic resampling and channel policy.
         public var capabilities: SoundIsolationCapabilities {
-            SoundIsolationCapabilities(
+            let isFile = if case .file = assets.storage { true } else { false }
+            return SoundIsolationCapabilities(
                 sounds: [.voice],
-                nativeSampleRates: assets == .builtIn ? .fixed(48_000) : .runtimeDetermined,
+                nativeSampleRates: isFile ? .runtimeDetermined : .fixed(48_000),
                 nativeChannels: .exact(1),
                 resamplesOtherSampleRates: true,
                 supportsChannelPolicy: true
@@ -155,12 +250,22 @@
         }
 
         /// The attribution and license of the model, for an app to show.
+        ///
+        /// The text names the version of a built-in checkpoint.
+        /// For a file that the app supplies, it names no version, because the model has not read the file.
         public var attribution: String {
-            """
-            Inworld Voice Isolator (voice-isolator-v1). Copyright 2026 Inworld AI. \
-            Licensed under the Apache License, Version 2.0. \
-            https://huggingface.co/\(checkpoint.repository)
-            """
+            let (name, link) =
+                switch assets.storage {
+                case .release(let release):
+                    ("Inworld Voice Isolator (\(release.name))", "https://huggingface.co/\(checkpoint.repository)")
+                case .file:
+                    ("Inworld Voice Isolator", "https://github.com/inworld-ai/voice-isolator")
+                }
+            return """
+                \(name). Copyright 2026 Inworld AI. \
+                Licensed under the Apache License, Version 2.0. \
+                \(link)
+                """
         }
 
         /// The number of bytes that the request from ``assetInstallationRequest()`` downloads
@@ -170,9 +275,22 @@
         /// The location of the checkpoint file, whether or not the file is there.
         var file: URL {
             switch assets.storage {
-            case .builtIn: store.fileURL(for: checkpoint)
+            case .release: store.fileURL(for: checkpoint)
             case .file(let url): url
             }
+        }
+
+        /// The error for a policy that the checkpoint does not have.
+        static func unsupportedPolicy(_ policy: Policy) -> SoundIsolationError {
+            .unsupportedConfiguration(
+                "The Inworld checkpoint has no policy named \(policy). Version 1.5 has the policies foreground and both."
+            )
+        }
+
+        /// Checks the policy against a built-in checkpoint, whose policies are known without its file.
+        private func validatePolicy() throws {
+            guard let policy, case .release(let release) = assets.storage else { return }
+            guard release.policies.contains(policy) else { throw Self.unsupportedPolicy(policy) }
         }
 
         /// What is wrong with the location of a file that the app supplies.
@@ -185,7 +303,8 @@
         /// Whether the device can run the model and the checkpoint file is installed.
         ///
         /// The check uses no network and computes no digest.
-        /// For the built-in checkpoint, it reads the small record of the verification
+        /// It does not check the ``policy``.
+        /// For a built-in checkpoint, it reads the small record of the verification
         /// and the attributes of the checkpoint file.
         /// One such read took about 0.07 milliseconds on an Apple M4 Max on 2026-11-24,
         /// so the property is synchronous, as the availability of the other models is.
@@ -194,7 +313,7 @@
         public var availability: Availability<UnavailableReason> {
             #if arch(arm64)
                 switch assets.storage {
-                case .builtIn:
+                case .release:
                     // A verified file is usable while an installation runs, so the installation is only a reason.
                     // It is read first: an installation that ends between the two reads leaves a verified file.
                     let isInstalling = store.isInstalling(checkpoint)
@@ -210,7 +329,7 @@
             #endif
         }
 
-        /// Returns a request for the checkpoint file (256 MB), or `nil` when the file is installed.
+        /// Returns a request for the checkpoint file, or `nil` when the file is installed.
         ///
         /// This method downloads nothing.
         /// The request's ``AssetInstallationRequest/downloadAndInstall()`` downloads the file and verifies it.
@@ -232,8 +351,11 @@
         ///
         /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/unavailableModel``
         ///   when the device cannot run the model,
+        ///   ``SoundIsolationError/Kind/unsupportedConfiguration``
+        ///   when the built-in checkpoint does not have the ``policy``,
         ///   or ``SoundIsolationError/Kind/assetsUnavailable`` when the file that the app supplies is absent.
         public func assetInstallationRequest() async throws -> AssetInstallationRequest? {
+            try validatePolicy()
             switch availability {
             case .available:
                 return nil
@@ -242,7 +364,7 @@
             case .unavailable:
                 break
             }
-            guard case .builtIn = assets.storage else {
+            guard case .release = assets.storage else {
                 throw SoundIsolationError.assetsUnavailable(missingFileDescription)
             }
             let checkpoint = checkpoint
@@ -264,8 +386,9 @@
         /// - Throws: A ``SoundIsolationError`` with kind ``SoundIsolationError/Kind/assetsUnavailable``
         ///   when the checkpoint file is not installed, ``SoundIsolationError/Kind/unavailableModel``
         ///   when the device cannot run the model, ``SoundIsolationError/Kind/unsupportedSound``
-        ///   when the model does not isolate the sound, or ``SoundIsolationError/Kind/unsupportedCheckpoint``
-        ///   when the file is not the offline checkpoint.
+        ///   when the model does not isolate the sound, ``SoundIsolationError/Kind/unsupportedConfiguration``
+        ///   when the checkpoint does not have the ``policy``, or ``SoundIsolationError/Kind/unsupportedCheckpoint``
+        ///   when the file is not an offline checkpoint that the package implements.
         public func makeExecutor(for request: SoundIsolationRequest) async throws -> any SoundIsolationExecutor {
             try await makeExecutor(for: request, afterVerifyIdentity: nil, evaluate: nil)
         }
@@ -278,10 +401,11 @@
         ) async throws -> any SoundIsolationExecutor {
             // The isolator checks the request before it asks; a direct caller may not.
             try request.validate(for: capabilities)
+            try validatePolicy()
             let expectedIdentity: InworldAssetStore.FileIdentity?
             #if arch(arm64)
                 switch assets.storage {
-                case .builtIn:
+                case .release:
                     // An installation removes the record of the verification before it changes the file.
                     guard let identity = store.verifiedIdentity(of: checkpoint) else {
                         throw SoundIsolationError.assetsUnavailable(
@@ -306,7 +430,8 @@
                     expectedIdentity: expectedIdentity,
                     evaluate: evaluate
                 )
-                return InworldSoundIsolationExecutor(runtime: runtime)
+                if let policy, !runtime.policies.contains(policy) { throw Self.unsupportedPolicy(policy) }
+                return InworldSoundIsolationExecutor(runtime: runtime, policy: policy)
             } catch {
                 throw isolationError(error)
             }
@@ -330,13 +455,15 @@
         /// The output is on the input's timeline; the windows delay its delivery, not its position.
         nonisolated let latency = 0
         private let runtime: InworldRuntime
+        private let policy: InworldSoundIsolationModel.Policy?
         private var assembler: InworldWindowAssembler
         private var isFinished = false
         /// The queue of calls, which admits one call at a time.
         nonisolated let admission = Admission()
 
-        init(runtime: InworldRuntime) {
+        init(runtime: InworldRuntime, policy: InworldSoundIsolationModel.Policy? = nil) {
             self.runtime = runtime
+            self.policy = policy
             sampleRate = Double(runtime.sampleRate)
             assembler = InworldWindowAssembler(chunk: runtime.chunk, overlap: runtime.overlap)
         }
@@ -365,7 +492,7 @@
                 var ready: [Float] = []
                 while let window = assembler.nextWindow() {
                     try Task.checkCancellation()
-                    let voice = try await runtime.render(window)
+                    let voice = try await runtime.render(window, policy: policy)
                     try Task.checkCancellation()
                     ready += assembler.accept(voice)
                 }
@@ -386,7 +513,7 @@
             try Task.checkCancellation()
             var voice: [Float]?
             if let window = assembler.lastWindow() {
-                voice = try await runtime.render(window)
+                voice = try await runtime.render(window, policy: policy)
                 try Task.checkCancellation()
             }
             await runtime.releaseBuffers()

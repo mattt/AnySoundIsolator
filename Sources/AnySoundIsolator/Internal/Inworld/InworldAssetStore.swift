@@ -1,8 +1,9 @@
 // This file is adapted from Inworld Voice Isolator (https://github.com/inworld-ai/voice-isolator),
 // Copyright 2026 Inworld AI, licensed under the Apache License, Version 2.0.
-// It adapts the entry `voice-isolator-v1` in `src/inworld/voice_isolation/registry.py`.
+// It adapts the entries `voice-isolator-v1` and `voice-isolator-v1.5` in `src/inworld/voice_isolation/registry.py`.
 // This file was changed from the original:
-// only the repository, revision, file name, size, and SHA-256 digest are copied;
+// only the repository, revision, file name, and SHA-256 digest are copied;
+// the sizes are those that Hugging Face reports for the files;
 // the code that downloads and verifies the file is new.
 // See the NOTICE file.
 
@@ -28,7 +29,8 @@
 
         /// `voice-isolator-v1`, the offline checkpoint, with 8-second windows that overlap by 2 seconds.
         ///
-        /// The values are those that `registry.py` in Inworld's package records.
+        /// The size is the one that Hugging Face reports.
+        /// The other values are those that `registry.py` in Inworld's package records.
         static let offline = InworldCheckpoint(
             repository: "inworld/voice-isolator",
             revision: "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970",
@@ -36,6 +38,46 @@
             size: 256_260_128,
             sha256: "647335a6aeb4dc706b895532c209d51e0e84a4849d17b339f00d4392a050ae53"
         )
+
+        /// `voice-isolator-v1.5`, the offline checkpoint with a choice of voices, with the same windows.
+        ///
+        /// About half of the file is for sung vocals, which the package does not run.
+        static let offlineV1_5 = InworldCheckpoint(
+            repository: "inworld/voice-isolator-v1.5",
+            revision: "050a26bd6e837e264cdb59c79eeb1c588beea74b",
+            path: "denoiser.safetensors",
+            size: 523_727_752,
+            sha256: "1cd585365e4a1666c8ea6b016eaabf083bba4bf580ba97ef1f44965e0c890744"
+        )
+    }
+
+    /// A release of Inworld's offline model that the package can download.
+    enum InworldRelease: Sendable, Hashable {
+        case v1
+        case v1_5
+
+        /// The name of the release in Inworld's `registry.py`.
+        var name: String {
+            switch self {
+            case .v1: "voice-isolator-v1"
+            case .v1_5: "voice-isolator-v1.5"
+            }
+        }
+
+        var checkpoint: InworldCheckpoint {
+            switch self {
+            case .v1: .offline
+            case .v1_5: .offlineV1_5
+            }
+        }
+
+        /// The policies that the checkpoint has, or none when its one policy is fixed in its weights.
+        var policies: [InworldSoundIsolationModel.Policy] {
+            switch self {
+            case .v1: []
+            case .v1_5: InworldSoundIsolationModel.Policy.speech
+            }
+        }
     }
 
     /// Locates, checks, and installs a checkpoint in the Hugging Face cache.

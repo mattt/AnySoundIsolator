@@ -170,6 +170,12 @@
              "sample_rate": 48000, "width": 512}
             """
 
+        /// The fields that the metadata of `voice-isolator-v1.5` adds to those of version 1.
+        static let voiceFields = """
+            "stereo_cross_channel": true, "two_stem_vocals": true, "vocals_chunk_seconds": 12.0,
+            "vocals_gated_branch": true, "vocals_refine_blocks": 4, "voice_policy_knob": true
+            """
+
         /// The configuration of a small network with the released checkpoint's structure:
         /// windows of 4,800 samples that overlap by 1,200, and one block of each kind.
         static let smallConfiguration = """
@@ -205,6 +211,8 @@
             changing change: (inout [String: MLXArray]) -> Void = { _ in }
         ) throws {
             let configuration = try configuration(smallConfiguration)
+            // Read without the check for unknown fields, so that a test can write a file with one.
+            let voices = try JSONDecoder().decode(InworldConfiguration.VoiceFields.self, from: Data(json.utf8))
             let width = configuration.width
             let inner = configuration.mambaExpand * width
             let states = configuration.mambaState
@@ -266,6 +274,10 @@
                         layerNorm("\(block).\(path).norm", width)
                     }
                 }
+            }
+            // The last weight that is drawn, so the others are the same with and without it.
+            if voices.policyKnob {
+                weight("policy_embedding.weight", [2, width], scale: 1)
             }
             change(&arrays)
             try save(arrays: arrays, metadata: ["config": json], url: url)

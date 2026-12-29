@@ -974,6 +974,111 @@
             }
         }
 
+        /// A weight of the right shape that is not a real floating-point array is an error with the weight's name,
+        /// before the network computes with it.
+        @Test(arguments: [
+            ("policy_embedding.weight", DType.complex64),
+            ("blocks.0.time_transformer.attn.qkv.weight", .complex64),
+            ("band_embedding", .int32),
+        ])
+        func checkpointWithAWrongTypeIsRefused(name: String, type: DType) async throws {
+            try await withTemporaryDirectory { directory in
+                let checkpoint = directory.appending(path: "small.safetensors")
+                let json = try InworldFixture.configuration(
+                    InworldFixture.smallConfiguration,
+                    setting: InworldFixture.voiceFields
+                )
+                try InworldFixture.writeSmallCheckpoint(to: checkpoint, configuration: json) { arrays in
+                    let weight = arrays[name]
+                    #expect(weight != nil)
+                    arrays[name] = weight?.asType(type)
+                }
+                let isolator = SoundIsolator(model: InworldSoundIsolationModel(assets: .file(checkpoint)))
+                let buffer = try TestAudio.buffer([TestAudio.voice(seconds: 0.1)])
+                await #expect {
+                    _ = try await isolator.isolate(buffer)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedCheckpoint else {
+                        return false
+                    }
+                    return error.message.contains(name)
+                }
+            }
+        }
+
+        /// A row of the policy embedding changes the voice, and a row of zeros gives the network without policies.
+        /// The policies share one loaded checkpoint, whose weights for vocals are not evaluated.
+        @Test func policiesSelectTheirRowsOfOneCheckpoint() async throws {
+            try await withTemporaryDirectory { directory in
+                let json = try InworldFixture.configuration(
+                    InworldFixture.smallConfiguration,
+                    setting: InworldFixture.voiceFields
+                )
+                let unusedShape = [3, 5, 7]
+                let checkpoint = directory.appending(path: "policies.safetensors")
+                try InworldFixture.writeSmallCheckpoint(to: checkpoint, configuration: json) { arrays in
+                    let rows = arrays["policy_embedding.weight"]
+                    #expect(rows?.shape == [2, 16])
+                    if let rows { arrays["policy_embedding.weight"] = stacked([rows[0] * 0, rows[1]]) }
+                    arrays["vocals_decoder.unused"] = MLXArray.ones(unusedShape)
+                }
+                let plain = directory.appending(path: "plain.safetensors")
+                try InworldFixture.writeSmallCheckpoint(to: plain)
+
+                let buffer = try TestAudio.buffer([TestAudio.voice(seconds: 0.26)])
+                func voice(_ model: InworldSoundIsolationModel) async throws -> [Float] {
+                    TestAudio.channels(try await SoundIsolator(model: model).isolate(buffer).buffer)[0]
+                }
+                let reference = try await voice(InworldSoundIsolationModel(assets: .file(plain)))
+                let standard = try await voice(InworldSoundIsolationModel(assets: .file(checkpoint)))
+                let foreground = try await voice(
+                    InworldSoundIsolationModel(assets: .file(checkpoint), policy: .foreground)
+                )
+                let both = try await voice(InworldSoundIsolationModel(assets: .file(checkpoint), policy: .both))
+                #expect(standard == foreground)
+                #expect(TestAudio.maximumDifference(foreground, reference) < 1e-6)
+                #expect(TestAudio.maximumDifference(both, reference) > 1e-3)
+
+                let shapes = Mutex<[[Int]]>([])
+                let request = SoundIsolationRequest(sound: .voice, sampleRate: 48_000, channelCount: 1)
+                let first = try await InworldSoundIsolationModel(assets: .file(checkpoint), policy: .foreground)
+                    .makeExecutor(
+                        for: request,
+                        evaluate: { arrays in
+                            shapes.withLock { $0 += arrays.map(\.shape) }
+                            try checkedEval(arrays)
+                        }
+                    )
+                let evaluated = shapes.withLock { $0 }
+                #expect(evaluated.contains([2, 16]))
+                #expect(!evaluated.contains(unusedShape))
+                // Another policy uses the checkpoint that is loaded.
+                let second = try await InworldSoundIsolationModel(assets: .file(checkpoint), policy: .both)
+                    .makeExecutor(for: request, evaluate: { _ in Issue.record("The checkpoint was loaded again.") })
+                #expect(InworldRuntime.entryCount(at: checkpoint) == 1)
+                withExtendedLifetime((first, second)) {}
+            }
+        }
+
+        /// A checkpoint without a choice of voices refuses each policy, also the one that describes it best.
+        @Test(arguments: [InworldSoundIsolationModel.Policy.foreground, .both])
+        func policyThatTheCheckpointDoesNotHaveIsRefused(policy: InworldSoundIsolationModel.Policy) async throws {
+            try await withTemporaryDirectory { directory in
+                let checkpoint = directory.appending(path: "small.safetensors")
+                try InworldFixture.writeSmallCheckpoint(to: checkpoint)
+                let model = InworldSoundIsolationModel(assets: .file(checkpoint), policy: policy)
+                let buffer = try TestAudio.buffer([TestAudio.voice(seconds: 0.1)])
+                await #expect {
+                    _ = try await SoundIsolator(model: model).isolate(buffer)
+                } throws: { error in
+                    guard let error = error as? SoundIsolationError, error.kind == .unsupportedConfiguration else {
+                        return false
+                    }
+                    return error.message.contains(policy.description)
+                }
+            }
+        }
+
         /// A checkpoint with a field that the package does not implement is an error before any audio runs,
         /// although the file has every weight that the network reads.
         @Test func checkpointWithAnUnknownFieldIsRefused() async throws {

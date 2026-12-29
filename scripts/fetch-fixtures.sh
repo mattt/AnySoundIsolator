@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Downloads Inworld's golden parity fixtures for the offline model into Fixtures/,
-# which Git ignores.
+# Downloads Inworld's golden parity fixtures for the offline models into Fixtures/,
+# which Git ignores: two of version 1, and one of each policy for speech of version 1.5.
 #
 # Each fixture holds input.wav, expected.npy, and meta.json.
 # expected.npy is the Float32 output of Inworld's training-side reference on the CPU.
@@ -14,8 +14,8 @@
 # and a fixture whose files all match is left as it is, without a request.
 set -euo pipefail
 
-# The commit of https://github.com/inworld-ai/voice-isolator that the port was made from.
-revision="c73b3fab81a870410cbac50d2f05f25edc4d10aa"
+# The commit of https://github.com/inworld-ai/voice-isolator that has the fixtures of both versions, v1.5.0.
+revision="cf61bfb874c7d1dfdda11b4a5b1ea1a67fc84a45"
 # INWORLD_FIXTURES_URL names another source, such as a mirror or a local copy for a test of this script.
 base="${INWORLD_FIXTURES_URL:-https://raw.githubusercontent.com/inworld-ai/voice-isolator/${revision}/tests/fixtures}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -55,7 +55,7 @@ download() {
         --output "${temporary}" "${base}/${fixture}/${file}"
 }
 
-for fixture in offline_3s offline_11s; do
+for fixture in offline_3s offline_11s v1.5_both_3s v1.5_foreground_11s; do
     directory="${root}/Fixtures/${fixture}"
     meta="${directory}/meta.json"
     mkdir -p "${directory}"

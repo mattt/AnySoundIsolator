@@ -39,18 +39,22 @@ env = { ENABLE_MLX_TESTS = "1" }
 run = "mise run _swift:mlx -- test --only-use-versions-from-resolved-file --traits MLX"
 
 [tasks."test:parity"]
-description = "Compare the Inworld model with Inworld's golden fixtures (downloads the checkpoint, 256 MB, unless it is in the Hugging Face cache)"
+description = "Compare the Inworld models with Inworld's golden fixtures (downloads the checkpoints, 256 MB and 524 MB, unless they are in the Hugging Face cache)"
 depends = ["fetch:fixtures"]
 env = { ENABLE_INWORLD_TESTS = "1" }
 run = "mise run _swift:mlx -- test --only-use-versions-from-resolved-file --traits MLX --filter InworldParityTests"
 
 [tasks."fetch:fixtures"]
-description = "Download Inworld's golden parity fixtures (3 MB, CC BY 4.0) into Fixtures/, which Git ignores"
+description = "Download Inworld's golden parity fixtures (8 MB, CC BY 4.0) into Fixtures/, which Git ignores"
 run = "scripts/fetch-fixtures.sh"
 
 [tasks."prepare:inworld"]
-description = "Download and verify the Inworld checkpoint (256 MB) in the Hugging Face cache"
+description = "Download and verify the Inworld version 1 checkpoint (256 MB) in the Hugging Face cache"
 run = "mise run _swift:mlx -- run --only-use-versions-from-resolved-file --traits MLX silence prepare --model inworld"
+
+[tasks."prepare:inworld-v1.5"]
+description = "Download and verify the Inworld version 1.5 checkpoint (524 MB) in the Hugging Face cache"
+run = "mise run _swift:mlx -- run --only-use-versions-from-resolved-file --traits MLX silence prepare --model inworld-v1.5"
 
 [tasks.lint]
 description = "Check the formatting of the Swift sources"

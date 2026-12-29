@@ -15,7 +15,7 @@ It can isolate live audio without a download.
 For recordings, the [`MLX` package trait](#inworld) adds
 [Inworld's Voice Isolator](https://github.com/inworld-ai/voice-isolator),
 a neural network that runs on the GPU with [MLX](https://github.com/ml-explore/mlx-swift).
-It needs a 256 MB download, runs slower, and uses more memory.
+It needs a 256 MB or 524 MB download, runs slower, and uses more memory.
 
 Every model preserves the input's sample rate, channel count, and frame count.
 Frame `n` of the output corresponds to frame `n` of the input.
@@ -217,6 +217,13 @@ if let request = try await isolator.assetInstallationRequest() {
 try await isolator.isolate(contentsOf: recording, to: voice)
 ```
 
+The model runs version 1 of Inworld's checkpoint unless you choose [version 1.5](#versions),
+which can keep the main speaker or everyone who talks.
+
+```swift
+let model = InworldSoundIsolationModel(assets: .builtInV1_5, policy: .both)
+```
+
 ### Command-line tool
 
 `silence` isolates the voice in a local file with its default subcommand, `isolate`.
@@ -237,6 +244,14 @@ downloading it if needed.
 $ swift run --traits MLX silence prepare --model inworld
 $ swift run --traits MLX silence recording.m4a voice.wav --model inworld
 $ swift run --traits MLX silence status --model inworld
+```
+
+Use `--model inworld-v1.5` for version 1.5,
+and `--voice-policy both` to keep everyone who talks instead of the main speaker.
+
+```console
+$ swift run --traits MLX silence prepare --model inworld-v1.5
+$ swift run --traits MLX silence interview.m4a voices.wav --model inworld-v1.5 --voice-policy both
 ```
 
 Use `status` to check availability and installed files.
@@ -284,15 +299,42 @@ Both quality settings took about the same time.
 
 `InworldSoundIsolationModel` is a Swift port of
 [Inworld's Voice Isolator](https://github.com/inworld-ai/voice-isolator)
-that runs the offline `voice-isolator-v1` checkpoint with MLX.
+that runs the offline checkpoints for speech with MLX.
 The network takes 48 kHz mono audio.
 Other rates require resampling.
 The default [channel policy](#stereo-input-and-a-mono-engine) gives stereo the same cost as mono.
 
+#### Versions
+
+| | Version 1 (default) | Version 1.5 |
+| --- | --- | --- |
+| `assets` | `.builtIn` | `.builtInV1_5` |
+| Checkpoint | [`voice-isolator-v1`](https://huggingface.co/inworld/voice-isolator) | [`voice-isolator-v1.5`](https://huggingface.co/inworld/voice-isolator-v1.5) |
+| `denoiser.safetensors` | 256,260,128 bytes | 523,727,752 bytes |
+| Voices | Main speaker | Main speaker (`.foreground`, the default) or everyone who talks (`.both`) |
+| Room reverberation | Removes the late part | Keeps it |
+
+The last two rows are Inworld's description of its models.
+If you want a dry voice from a recording in an echoing room, use version 1.
+Version 1.5 keeps the voice in its room.
+
+Version 1 has no choice of policy.
+If you pass a `policy` with `.builtIn`, `assetInstallationRequest()` and isolation
+throw a `SoundIsolationError` with kind `.unsupportedConfiguration`, before any download.
+For a file that you supply, only the file tells which policies it has.
+If it does not have the `policy`, isolation throws the same kind of error after it reads the file,
+and `assetInstallationRequest()` does not.
+
+Version 1.5 can also separate sung vocals from music, in stereo.
+The package does not have that policy.
+About half of the file is for it; the package reads the whole file and keeps only the weights for speech.
+
+In the parity tests, the largest error against Inworld's four reference renders of the two versions
+was 6e-7. Inworld's own test accepts 1e-4.
+
 #### Install the model
 
-The model uses `denoiser.safetensors` (256,260,128 bytes)
-from [`inworld/voice-isolator`](https://huggingface.co/inworld/voice-isolator).
+The model uses one file, `denoiser.safetensors`, from the repository of its version.
 `assetInstallationRequest()` returns a request, or `nil` if the model is ready.
 It throws if the hardware cannot run the model or a file you supply is missing.
 Call `downloadAndInstall()` to fetch the pinned revision,
@@ -334,6 +376,9 @@ which the package excludes from backups.
 Besides App Sandbox, only downloading requires an entitlement for outgoing network connections.
 Pass `assets: .file(url)` to use your own file without downloading or checking its digest
 (supplied files must be regular files no larger than 1 GiB).
+The file can be either version.
+Isolation throws a `SoundIsolationError` with kind `.unsupportedCheckpoint`
+if the file's configuration has a feature that the package does not implement.
 
 #### Streaming
 
@@ -359,8 +404,19 @@ after the process's first render on 2026-11-20.
 | 1 min | 5.79 to 5.84 s | 4.3 to 4.6 GB |
 | 10 min | 58.6 to 59.6 s | 4.4 GB |
 
-File output began after about 0.6 s.
-Open streams share the 256 MB weights and process one window at a time
+These rows are for version 1.
+On 2026-12-29, the same Mac isolated one minute of audio seven times with version 1
+and seven times with each policy of version 1.5, while other work kept its processors busy.
+Compare the versions with each other, and not with the table above.
+
+| Version | Time, file to file | Peak memory footprint |
+| --- | --- | --- |
+| 1 | 7.6 to 11.1 s | 3.9 to 4.4 GB |
+| 1.5, `.foreground` | 7.0 to 9.2 s | 4.0 to 4.8 GB |
+| 1.5, `.both` | 7.4 to 9.7 s | 4.1 to 5.0 GB |
+
+With version 1, file output began after about 0.6 s.
+Open streams of one version share 256 MB of weights, whatever their policies, and process one window at a time
 to keep memory use bounded.
 
 By default, MLX's limit for its cache of freed GPU buffers is its memory limit,
@@ -460,7 +516,8 @@ If files are missing, `makeExecutor(for:)` throws `SoundIsolationError.assetsUna
 
 ## Limitations
 
-- The package does not have Inworld's realtime checkpoint.
+- The package does not have Inworld's realtime checkpoint,
+  or the policy of version 1.5 that separates sung vocals from music.
 - Inworld does not run on an Intel Mac and is untested with less than 36 GB of memory.
   The library compiles for iOS with the `MLX` trait, but nobody has run it there.
   On a Mac, the process used more than 4 GB,
@@ -688,9 +745,10 @@ MLX tasks require Apple silicon and the Metal toolchain.
 | `mise run build:mlx:ios` | Compile the library for iOS with the `MLX` trait. |
 | `mise run test` | Run the tests, which make their own audio. |
 | `mise run test:mlx` | Run the tests with the `MLX` trait and its GPU tests, without a download. |
-| `mise run test:parity` | Compare the Inworld model with Inworld's golden fixtures. Downloads the checkpoint (256 MB) unless it is in the Hugging Face cache. |
-| `mise run fetch:fixtures` | Download Inworld's golden fixtures (3 MB, CC BY 4.0) into `Fixtures/`, which Git ignores. |
-| `mise run prepare:inworld` | Download and verify the Inworld checkpoint (256 MB). |
+| `mise run test:parity` | Compare the Inworld models with Inworld's golden fixtures. Downloads the checkpoints (256 MB and 524 MB) unless they are in the Hugging Face cache. |
+| `mise run fetch:fixtures` | Download Inworld's golden fixtures (8 MB, CC BY 4.0) into `Fixtures/`, which Git ignores. |
+| `mise run prepare:inworld` | Download and verify the Inworld version 1 checkpoint (256 MB). |
+| `mise run prepare:inworld-v1.5` | Download and verify the Inworld version 1.5 checkpoint (524 MB). |
 | `mise run lint` | Check the formatting of the Swift sources. |
 | `mise run format` | Format the Swift sources in place. |
 

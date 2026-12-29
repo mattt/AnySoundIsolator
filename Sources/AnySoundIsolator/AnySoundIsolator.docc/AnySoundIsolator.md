@@ -44,12 +44,24 @@ if let request = try await isolator.assetInstallationRequest() {
 try await isolator.isolate(contentsOf: recording, to: voice)
 ```
 
-The request downloads and verifies one 256 MB file in the Hugging Face cache.
+The request downloads and verifies one file, 256 MB for version 1 of the model, in the Hugging Face cache.
 In a sandboxed app, the file goes into the app's container
 unless `HF_HUB_CACHE` or `HF_HOME` names another directory.
 
+Version 1.5 is a 524 MB file, and it has a choice of voices:
+the main speaker, or everyone who talks.
+
+```swift
+let model = InworldSoundIsolationModel(assets: .builtInV1_5, policy: .both)
+```
+
+As Inworld describes them, version 1 removes the late part of a room's reverberation,
+and version 1.5 keeps it.
+Version 1 is the default, and it accepts no policy.
+
 On 2026-11-20, an Apple M4 Max processed about 10 seconds of audio per second.
-Peak memory use was 4.2 to 4.6 GB.
+Peak memory use was 4.2 to 4.6 GB with version 1.
+On 2026-12-29, it was 4.0 to 5.0 GB with version 1.5.
 The network works in windows of 8 seconds,
 so a stream receives its first frames after 8 seconds of input,
 or at the end of a shorter input.
