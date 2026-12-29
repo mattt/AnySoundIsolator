@@ -55,6 +55,8 @@
             ("offline_11s", InworldSoundIsolationModel()),
             ("v1.5_both_3s", InworldSoundIsolationModel(assets: .builtInV1_5, policy: .both)),
             ("v1.5_foreground_11s", InworldSoundIsolationModel(assets: .builtInV1_5, policy: .foreground)),
+            // Without a policy, the checkpoint's default is the row for the main speaker, and not the lack of a row.
+            ("v1.5_foreground_11s", InworldSoundIsolationModel(assets: .builtInV1_5)),
         ])
         func fileMatchesTheGoldenFixture(fixture: String, model: InworldSoundIsolationModel) async throws {
             let isolator = try await Self.isolator(model)
@@ -72,7 +74,8 @@
                 #expect(voice.count == 1)
                 let error = TestAudio.maximumDifference(voice[0], expected)
                 let below = 20 * log10(Self.level(expected) / error)
-                print("parity: \(fixture) file: maximum absolute error \(error), \(below) dB below the signal")
+                let policy = model.policy.map { "policy \($0)" } ?? "no policy"
+                print("parity: \(fixture) file, \(policy): maximum error \(error), \(below) dB below the signal")
                 #expect(error <= Self.tolerance)
             }
         }
